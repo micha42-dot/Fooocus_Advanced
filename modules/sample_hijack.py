@@ -131,7 +131,9 @@ def sample_hacked(model, noise, positive, negative, cfg, device, sampler, sigmas
 
     extra_args = {"cond":positive, "uncond":negative, "cond_scale": cfg, "model_options": model_options, "seed":seed}
 
-    if current_refiner is not None and hasattr(current_refiner.model, 'extra_conds'):
+    switch_pending = (current_refiner is not None and 0 < refiner_switch_step < len(sigmas) - 1
+                      and hasattr(current_refiner.model, 'extra_conds'))
+    if switch_pending:
         positive_refiner = clip_separate_after_preparation(positive, target_model=current_refiner.model)
         negative_refiner = clip_separate_after_preparation(negative, target_model=current_refiner.model)
 
@@ -160,8 +162,12 @@ def sample_hacked(model, noise, positive, negative, cfg, device, sampler, sigmas
         return
 
     def callback_wrap(step, x0, x, total_steps):
-        if step == refiner_switch_step and current_refiner is not None:
+        nonlocal switch_pending
+        # Callbacks are zero-based and run after the step's model evaluations.
+        # DPM fast can finish several evaluations in a single solver step.
+        if switch_pending and refiner_switch_step <= step + 1 < total_steps:
             refiner_switch()
+            switch_pending = False
         if callback is not None:
             # residual_noise_preview = x - x0
             # residual_noise_preview /= residual_noise_preview.std()

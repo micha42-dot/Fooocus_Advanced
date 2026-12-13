@@ -366,11 +366,24 @@ def is_json(data: str) -> bool:
     return True
 
 
-def get_filname_by_stem(lora_name, filenames: List[str]) -> str | None:
+def resolve_lora_reference(lora_name, filenames: List[str], warn=print) -> str | None:
+    """Resolve only installed names, accepting either slash in relative paths."""
+    reference = lora_name.strip().replace('\\', '/')
+    qualified = '/' in reference
+    # An explicit ./ selects a file in the LoRA root.
+    reference = os.path.normcase(reference.removeprefix('./'))
+    matches = []
     for filename in filenames:
-        path = Path(filename)
-        if lora_name == path.stem:
-            return filename
+        candidate = filename.replace('\\', '/')
+        if not qualified:
+            candidate = candidate.rsplit('/', 1)[-1]
+        candidate = os.path.normcase(candidate)
+        if reference in (candidate, os.path.splitext(candidate)[0]):
+            matches.append(filename)
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        warn(f'Skipped ambiguous LoRA "{lora_name}". Specify its relative path or select it in the LoRA menu.')
     return None
 
 
@@ -392,7 +405,7 @@ def get_enabled_loras(loras: list, remove_none=True) -> list:
 
 def parse_lora_references_from_prompt(prompt: str, loras: List[Tuple[AnyStr, float]], loras_limit: int = 5,
                                       skip_file_check=False, prompt_cleanup=True, deduplicate_loras=True,
-                                      lora_filenames=None) -> tuple[List[Tuple[AnyStr, float]], str]:
+                                      lora_filenames=None, warn=print) -> tuple[List[Tuple[AnyStr, float]], str]:
     # prevent unintended side effects when returning without detection
     loras = loras.copy()
 
@@ -412,7 +425,7 @@ def parse_lora_references_from_prompt(prompt: str, loras: List[Tuple[AnyStr, flo
         for match in matches:
             lora_name = match[1] + '.safetensors'
             if not skip_file_check:
-                lora_name = get_filname_by_stem(match[1], lora_filenames)
+                lora_name = resolve_lora_reference(match[1], lora_filenames, warn)
             if lora_name is not None:
                 found_loras.append((lora_name, float(match[2])))
             token = token.replace(match[0], '')

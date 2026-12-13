@@ -55,7 +55,7 @@ def generate_clicked(task: worker.AsyncTask):
         time.sleep(0.01)
         if len(task.yields) > 0:
             flag, product = task.yields.pop(0)
-            if flag == 'error':
+            if flag in ('error', 'warning'):
                 gr.Warning(product)
             if flag == 'preview':
 

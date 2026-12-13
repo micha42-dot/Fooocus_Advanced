@@ -185,7 +185,7 @@ def get_list(key: str, fallback: str | None, source_dict: dict, results: list, d
         styles = _sequence(source_dict.get(key, source_dict.get(fallback, default)))
         if not all(isinstance(style, str) for style in styles):
             raise ValueError('Invalid style name')
-        results.append(list(styles))
+        results.append(modules.sdxl_styles.filter_styles(styles, gr.Warning))
     except (ValueError, SyntaxError, TypeError, RecursionError):
         results.append(gr.update())
 

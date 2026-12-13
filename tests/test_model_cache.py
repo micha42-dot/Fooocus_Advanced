@@ -124,6 +124,8 @@ class TestModelCache(unittest.TestCase):
         self.assertEqual(candidate(12, 24, denoise=.5), ('base', None))
         self.assertEqual(candidate(12, 12, denoise=1), ('base', None))
         self.assertEqual(candidate(12, 10, denoise=1), ('base', 'other'))
+        self.assertEqual(candidate(1, 0), ('base', None))
+        self.assertEqual(candidate(4, 0, denoise=.85), candidate(4, 1, denoise=.85))
 
     def test_lora_reloads_and_failed_load_does_not_replace_working_clone(self):
         loader = Mock(side_effect=[{}, OSError('busy'), {}])

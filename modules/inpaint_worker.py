@@ -29,25 +29,15 @@ def box_blur(x, k):
     return np.array(x)
 
 
-def max_filter_opencv(x, ksize=3):
-    # Use OpenCV maximum filter
-    # Make sure the input type is int16
-    return cv2.dilate(x, np.ones((ksize, ksize), dtype=np.int16))
-
-
 def morphological_open(x):
-    # Convert array to int16 type via threshold operation
-    x_int16 = np.zeros_like(x, dtype=np.int16)
-    x_int16[x > 127] = 256
-
-    for i in range(32):
-        # Use int16 type to avoid overflow
-        maxed = max_filter_opencv(x_int16, ksize=3) - 8
-        x_int16 = np.maximum(maxed, x_int16)
-
-    # Clip negative values to 0 and convert back to uint8 type
-    x_uint8 = np.clip(x_int16, 0, 255).astype(np.uint8)
-    return x_uint8
+    # Each 3x3 dilation used to extend the mask by one chessboard pixel
+    # and subtract 8. Cap the distance before scaling, including empty masks.
+    distance = cv2.distanceTransform((x <= 127).astype(np.uint8), cv2.DIST_C, 3)
+    np.minimum(distance, 32, out=distance)
+    distance *= -8
+    distance += 256
+    np.minimum(distance, 255, out=distance)
+    return distance.astype(np.uint8)
 
 
 def up255(x, t=0):
@@ -83,22 +73,15 @@ def regulate_abcd(x, a, b, c, d):
 
 
 def compute_initial_abcd(x):
-    indices = np.where(x)
-    a = np.min(indices[0])
-    b = np.max(indices[0])
-    c = np.min(indices[1])
-    d = np.max(indices[1])
-    abp = (b + a) // 2
-    abm = (b - a) // 2
-    cdp = (d + c) // 2
-    cdm = (d - c) // 2
-    l = int(max(abm, cdm) * 1.15)
-    a = abp - l
-    b = abp + l + 1
-    c = cdp - l
-    d = cdp + l + 1
-    a, b, c, d = regulate_abcd(x, a, b, c, d)
-    return a, b, c, d
+    left, top, width, height = cv2.boundingRect(x.astype(np.uint8, copy=False))
+    if not width or not height:
+        raise ValueError('Cannot crop an empty inpaint mask.')
+    row = top + (height - 1) // 2
+    col = left + (width - 1) // 2
+    side = max(height, width)
+    # Keep the existing padding, but cover the far edge of even-sized masks.
+    radius = max(side // 2, int(((side - 1) // 2) * 1.15))
+    return regulate_abcd(x, row - radius, row + radius + 1, col - radius, col + radius + 1)
 
 
 def solve_abcd(x, a, b, c, d, k):
@@ -134,15 +117,13 @@ def solve_abcd(x, a, b, c, d, k):
 
 
 def fooocus_fill(image, mask):
-    current_image = image.copy()
-    raw_image = image.copy()
-    area = np.where(mask < 127)
-    store = raw_image[area]
+    current_image = image
+    preserve = (mask < 127).astype(np.uint8)
 
     for k, repeats in [(512, 2), (256, 2), (128, 4), (64, 4), (33, 8), (15, 8), (5, 16), (3, 16)]:
         for _ in range(repeats):
             current_image = box_blur(current_image, k)
-            current_image[area] = store
+            cv2.copyTo(image, preserve, current_image)
 
     return current_image
 
@@ -163,7 +144,6 @@ class InpaintWorker:
 
         # resize to make images ready for diffusion
         self.interested_image = set_image_shape_ceil(self.interested_image, 1024)
-        self.interested_fill = self.interested_image.copy()
         H, W, C = self.interested_image.shape
 
         # process mask
@@ -172,6 +152,8 @@ class InpaintWorker:
         # compute filling
         if use_fill:
             self.interested_fill = fooocus_fill(self.interested_image, self.interested_mask)
+        else:
+            self.interested_fill = self.interested_image.copy()
 
         # soft pixels
         self.mask = morphological_open(mask)

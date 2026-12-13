@@ -51,7 +51,7 @@ class TestExternalAPIWorker(unittest.TestCase):
         task = SimpleNamespace(base_model_name=external_api.API_BASE_MODEL, refiner_model_name='local.safetensors',
                                seed=42, style_selections=[sdxl_styles.random_style_name], performance_selection=None,
                                performance_loras=[], loras=[], read_wildcards_in_order=False, vae_name='Default',
-                               clip_skip=2, cfg_scale=4)
+                               clip_skip=2, cfg_scale=4, warn=Mock())
         return env, task
 
     def test_enhance_uses_source_seed_array_position_and_style_after_skip(self):

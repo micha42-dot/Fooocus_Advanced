@@ -807,7 +807,10 @@ Example prompt: `flower <lora:sunflowers:1.2>`
 
 Processed only for positive prompt.
 
-Applies a LoRA to the prompt. The LoRA file must be located in the `models/loras` directory.
+Fooocus looks for the LoRA in the configured LoRA folders. A unique filename works even in a subfolder.
+If several files share the same name, specify a relative path such as `<lora:flowers/sunflowers:1.2>`
+or use `<lora:./sunflowers:1.2>` for a file directly in the LoRA folder. Fooocus skips ambiguous
+references and displays a warning. You can also include the file extension.
 
 ## Advanced Features
 

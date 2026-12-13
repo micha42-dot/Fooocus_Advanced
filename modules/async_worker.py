@@ -29,11 +29,13 @@ class AsyncTask:
             normalize_inpaint_mask_model,
         )
         from modules.util import get_enabled_loras
+        from modules.sdxl_styles import filter_styles
         from modules.config import default_max_lora_number
         import args_manager
 
         self.args = args.copy()
         self.yields = []
+        self.warnings = set()
         self.results = []
         self.last_stop = False
         self.interrupted = False
@@ -54,7 +56,7 @@ class AsyncTask:
         self.prompt = args.pop()
         self.negative_prompt = args.pop()
         self.translate_prompts = args.pop()
-        self.style_selections = args.pop()
+        self.style_selections = filter_styles(args.pop(), self.warn)
 
         self.performance_selection = Performance(args.pop())
         self.steps = self.performance_selection.steps()
@@ -205,6 +207,13 @@ class AsyncTask:
         self.enhance_stats = {}
         # Keep only the non-empty marker used by webui.generate_clicked, not the copied API keys.
         self.args = [True]
+
+    def warn(self, message):
+        # Enhance may parse the same prompt for every mask and image.
+        if message not in self.warnings:
+            self.warnings.add(message)
+            print(f'[Fooocus] {message}')
+            self.yields.append(['warning', message])
 
 
 class EarlyReturnException(BaseException):
@@ -971,7 +980,8 @@ def worker(queue):
     def apply_overrides(async_task, steps, height, width):
         if async_task.overwrite_step > 0:
             steps = async_task.overwrite_step
-        switch = round(steps * async_task.refiner_switch)
+        # A VAE swap needs a noise estimate from at least one base step.
+        switch = max(1, round(steps * async_task.refiner_switch))
         if async_task.overwrite_switch > 0:
             switch = min(steps, int(async_task.overwrite_switch))
         if async_task.overwrite_width > 0:
@@ -996,7 +1006,7 @@ def worker(queue):
                                                               async_task.performance_selection)
         loras, prompt = parse_lora_references_from_prompt(prompt, async_task.loras,
                                                           modules.config.default_max_lora_number,
-                                                          lora_filenames=lora_filenames)
+                                                          lora_filenames=lora_filenames, warn=async_task.warn)
         loras += async_task.performance_loras
         tasks = []
         indices = [source_task['image_index']] if source_task is not None else range(image_number)

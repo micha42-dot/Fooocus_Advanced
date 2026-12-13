@@ -90,8 +90,9 @@ class TestTileSampling(unittest.TestCase):
         manager = SimpleNamespace(get_torch_device=lambda: 'cpu')
         core = Mock()
 
-        def sample(latent, **kwargs):
-            settings.eps_record = latent['samples']
+        def sample(latent, start_step, last_step, **kwargs):
+            if last_step > start_step and settings.eps_record is not None:
+                settings.eps_record = latent['samples']
             return latent
 
         core.ksampler.side_effect = sample
@@ -100,7 +101,7 @@ class TestTileSampling(unittest.TestCase):
             ldm_patched=SimpleNamespace(modules=SimpleNamespace(model_management=manager)),
             final_unet=Mock(), final_vae=Mock(), final_refiner_unet=Mock(), final_refiner_vae=None,
             final_clip=Mock(), clip_separate=Mock(), vae_parse=lambda latent: latent,
-            calculate_sigmas=lambda **kw: torch.tensor([2., 1., .5, 0.]))
+            calculate_sigmas=lambda steps, **kw: torch.linspace(2., 0., steps + 1))
         for seeds, expected in ((7, 8), ([7], [8]), ([7, 30], [8, 31]), ((7, 30), [8, 31])):
             with self.subTest(seeds=seeds):
                 core.reset_mock()
@@ -109,6 +110,14 @@ class TestTileSampling(unittest.TestCase):
                         latent={'samples': torch.zeros(count, 4, 8, 8)}, refiner_swap_method='vae')
                 self.assertEqual([call.kwargs['seed'] for call in core.ksampler.call_args_list],
                                  [seeds, expected])
+
+        for steps, expected in ((4, [1, 3]), (1, [1])):
+            with self.subTest(steps=steps, switch=0):
+                core.reset_mock()
+                process([], [], steps, 0, 64, 64, 7, None, 'euler', 'normal',
+                        latent={'samples': torch.zeros(1, 4, 8, 8)}, refiner_swap_method='vae')
+                self.assertEqual([call.kwargs['last_step'] for call in core.ksampler.call_args_list], expected)
+                self.assertIsNone(settings.eps_record)
 
     def test_oom_retries_with_the_original_coordinate_seeds(self):
         manager = SimpleNamespace(total_vram=24000)

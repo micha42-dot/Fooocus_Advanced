@@ -345,6 +345,7 @@ def calculate_sigmas(sampler, model, scheduler, steps, denoise):
 def get_candidate_vae(steps, switch, denoise=1.0, refiner_swap_method='joint'):
     assert refiner_swap_method in ['joint', 'separate', 'vae']
 
+    switch = max(1, switch)
     if switch >= steps:
         return final_vae, None
 
@@ -368,6 +369,7 @@ def process_diffusion(positive_cond, negative_cond, steps, switch, width, height
 
     assert refiner_swap_method in ['joint', 'separate', 'vae']
 
+    switch = max(1, switch)
     if switch >= steps:
         # A switch at the end leaves no second sampling pass or VAE conversion.
         refiner_swap_method = 'joint'

@@ -53,6 +53,22 @@ random_style_name = 'Random Style'
 legal_style_names = [fooocus_expansion, random_style_name] + style_keys
 
 
+def filter_styles(selected, warn):
+    """Keep installed styles in prompt order, including the two special options."""
+    available = []
+    missing = []
+    for name in selected:
+        if name == fooocus_expansion and name in available:
+            continue
+        if name in legal_style_names:
+            available.append(name)
+        else:
+            missing.append(name)
+    if missing:
+        warn('Skipped unavailable styles: ' + ', '.join(missing))
+    return available
+
+
 def get_random_style(rng: Random) -> str:
     return rng.choice(list(styles.items()))[0]
 

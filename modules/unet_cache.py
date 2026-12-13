@@ -54,6 +54,10 @@ class DeepCache:
         self.misses = 0
         self.bypasses = 0
 
+    def release_features(self):
+        """Drop device tensors at the end of sampling, retaining run statistics."""
+        self.states.clear()
+
     def configure(self, profile_name='off', steps=None, compiled=False):
         self.reset_stats()
         self.profile_name = profile_name if profile_name in PROFILES else 'off'

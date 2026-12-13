@@ -100,6 +100,10 @@ class TestEnhanceWorker(unittest.TestCase):
                 task.overwrite_switch = absolute
                 result = namespace['apply_overrides'](task, requested, 800, 600)
                 self.assertEqual(result, (*expected, 600, 800))
+        task.refiner_switch = .1
+        task.overwrite_step = 4
+        task.overwrite_switch = -1
+        self.assertEqual(namespace['apply_overrides'](task, 30, 800, 600), (4, 1, 600, 800))
 
     def test_gallery_keeps_grid_after_grouping_finished_enhancements(self):
         path = self.path.parents[1] / 'webui.py'
@@ -277,7 +281,7 @@ class TestEnhanceWorker(unittest.TestCase):
                         and isinstance(n.target, ast.Name) and n.target.id == 'enhance_ctrls')
         tree = ast.parse(self.path.read_text(encoding='utf-8'))
         task_class = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'AsyncTask')
-        init = next(n for n in task_class.body if isinstance(n, ast.FunctionDef))
+        init = next(n for n in task_class.body if isinstance(n, ast.FunctionDef) and n.name == '__init__')
         loop = next(n for n in init.body if isinstance(n, ast.For)
                     and any(isinstance(a, ast.Attribute) and a.attr == 'default_enhance_tabs'
                             for a in ast.walk(n.iter)))

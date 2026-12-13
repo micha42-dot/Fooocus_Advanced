@@ -66,14 +66,18 @@ class ResolutionCompiledForward:
             self.profiles.move_to_end(key)
             return profile(*args, **kwargs)
 
+        if key in self.skipped_profiles:
+            return self.original_forward(*args, **kwargs)
+
         if len(self.profiles) >= self.max_profiles:
-            if key not in self.skipped_profiles:
-                self.skipped_profiles.add(key)
-                print(f'[Performance] Compile profile limit reached; using eager UNet for {key[0]}.')
+            self.skipped_profiles.add(key)
+            print(f'[Performance] Compile profile limit reached; using eager UNet for {key[0]}.')
             return self.original_forward(*args, **kwargs)
 
         try:
             profile = self._create_profile(key)
+        except torch.cuda.OutOfMemoryError:
+            raise
         except Exception as error:
             self.skipped_profiles.add(key)
             print(f'[Performance] Could not create compile profile {key[0]}: {error}')

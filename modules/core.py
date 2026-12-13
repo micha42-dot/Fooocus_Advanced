@@ -315,7 +315,7 @@ def ksampler(model, positive, negative, latent, seed=None, steps=30, cfg=7.0, sa
     if "noise_mask" in latent:
         noise_mask = latent["noise_mask"]
 
-    previewer = get_previewer(model)
+    previewer = None if disable_preview else get_previewer(model)
 
     if previewer_start is None:
         previewer_start = 0
@@ -326,7 +326,7 @@ def ksampler(model, positive, negative, latent, seed=None, steps=30, cfg=7.0, sa
     def callback(step, x0, x, total_steps):
         ldm_patched.modules.model_management.throw_exception_if_processing_interrupted()
         y = None
-        if previewer is not None and not disable_preview:
+        if previewer is not None:
             y = previewer(x0, previewer_start + step, previewer_end)
         if callback_function is not None:
             callback_function(previewer_start + step, x0, x, previewer_end, y)
@@ -364,6 +364,7 @@ def ksampler(model, positive, negative, latent, seed=None, steps=30, cfg=7.0, sa
         for cache in caches:
             if cache is None:
                 continue
+            cache.release_features()
             stats = cache.stats()
             modules.performance_metrics.record_counter('deep_cache_hits', stats['hits'])
             modules.performance_metrics.record_counter('deep_cache_misses', stats['misses'])
@@ -377,14 +378,19 @@ def ksampler(model, positive, negative, latent, seed=None, steps=30, cfg=7.0, sa
 @torch.no_grad()
 @torch.inference_mode()
 def pytorch_to_numpy(x):
-    return [np.clip(255. * y.cpu().numpy(), 0, 255).astype(np.uint8) for y in x]
+    images = []
+    for y in x:
+        pixels = 255. * y.cpu().numpy()
+        np.clip(pixels, 0, 255, out=pixels)
+        images.append(pixels.astype(np.uint8))
+        del pixels
+    return images
 
 
 @torch.no_grad()
 @torch.inference_mode()
 def numpy_to_pytorch(x):
-    y = x.astype(np.float32) / 255.0
-    y = y[None]
-    y = np.ascontiguousarray(y.copy())
-    y = torch.from_numpy(y).float()
-    return y
+    # Own one contiguous buffer, even for flipped views or read-only inputs.
+    pixels = np.array(x, dtype=np.float32, order='C', copy=True)
+    pixels /= 255.0
+    return torch.from_numpy(pixels[None])

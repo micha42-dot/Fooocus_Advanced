@@ -40,10 +40,13 @@ class Censor:
         self.init()
         model_management.load_model_gpu(self.safety_checker_model)
 
-        single = False
-        if not isinstance(images, (list, np.ndarray)):
+        # The checker replaces entire batch entries. An HWC array is one
+        # image, so indexing it directly would replace only a single row.
+        single = not isinstance(images, list) and not (isinstance(images, np.ndarray) and images.ndim == 4)
+        if single:
             images = [images]
-            single = True
+        else:
+            images = list(images)
 
         safety_checker_input = self.clip_image_processor(images, return_tensors="pt")
         safety_checker_input.to(device=self.load_device)

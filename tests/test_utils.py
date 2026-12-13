@@ -1,11 +1,34 @@
 import os
 import unittest
+from unittest.mock import Mock
 
 import modules.flags
 from modules import util
 
 
 class TestUtils(unittest.TestCase):
+    def test_inline_lora_ambiguity_is_independent_of_scan_order(self):
+        files = ['A/portrait.safetensors', 'B/portrait.safetensors', 'portrait.safetensors']
+        for filenames in (files, files[::-1]):
+            warn = Mock()
+            parsed = util.parse_lora_references_from_prompt(
+                'fox, <lora:portrait:0.5>', [], lora_filenames=filenames, warn=warn)
+            self.assertEqual(parsed, ([], 'fox'))
+            warn.assert_called_once()
+            self.assertIn('portrait', warn.call_args.args[0])
+
+    def test_inline_lora_relative_paths_and_extensions(self):
+        files = ['A/portrait.safetensors', r'B\portrait.safetensors', 'portrait.safetensors',
+                 'C/unique.v2.safetensors', 'C/other.ckpt', 'C/other.safetensors']
+        for name, expected in (('A/portrait', 0), (r'A\portrait', 0), ('B/portrait.safetensors', 1),
+                               ('./portrait', 2), ('unique.v2', 3), ('C/other.ckpt', 4)):
+            with self.subTest(reference=name):
+                result = util.parse_lora_references_from_prompt(
+                    f'fox, <lora:{name}:-0.5>', [], lora_filenames=files)
+                self.assertEqual(result, ([(files[expected], -.5)], 'fox'))
+        self.assertIsNone(util.resolve_lora_reference('D/portrait', files))
+        self.assertIsNone(util.resolve_lora_reference('../portrait', files))
+
     def test_can_parse_tokens_with_lora(self):
         test_cases = [
             {

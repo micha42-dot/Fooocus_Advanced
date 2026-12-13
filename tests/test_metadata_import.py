@@ -13,6 +13,17 @@ from modules import config, external_api, flags, hash_cache, meta_parser, model_
 
 
 class TestMetadataImport(unittest.TestCase):
+    def test_unknown_styles_are_skipped_without_losing_valid_styles(self):
+        for names, expected in (
+            (['Random Style', 'missing-style', 'Fooocus V2'], ['Random Style', 'Fooocus V2']),
+            (['missing-style'], []),
+        ):
+            with self.subTest(names=names), patch.object(meta_parser.gr, 'Warning') as warn:
+                controls = meta_parser.load_parameter_button_click(dict(styles=str(names)), False, '')
+                self.assertEqual(controls[4], expected)
+                warn.assert_called_once()
+                self.assertIn('missing-style', warn.call_args.args[0])
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
