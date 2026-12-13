@@ -23,6 +23,7 @@ FAL_KEY_ENV = 'FAL_KEY'
 REPLICATE_KEY_ENV = 'REPLICATE_API_TOKEN'
 ENV_FILE_PATH = Path(__file__).resolve().parent.parent / '.env'
 _ENV_FILE_LOCK = threading.Lock()
+MAX_IMAGE_BYTES = 64 * 1024 * 1024
 
 
 class ExternalAPIError(RuntimeError):
@@ -31,6 +32,11 @@ class ExternalAPIError(RuntimeError):
 
 class ExternalAPICancelled(ExternalAPIError):
     pass
+
+
+def _check_cancelled(cancel_requested):
+    if cancel_requested and cancel_requested():
+        raise ExternalAPICancelled('External API generation was cancelled.')
 
 
 @dataclass(frozen=True)
@@ -493,6 +499,7 @@ def _run_fal_request(client, model: APIModel, payload: dict, api_key: str,
                             else 'Generating with fal.ai ...')
             last_status = state
         if state == 'COMPLETED':
+            _check_cancelled(cancel_requested)
             return _response_json(client.get(response_url, headers=headers), api_key)
         if state in {'FAILED', 'CANCELLED', 'ERROR'}:
             raise ExternalAPIError(
@@ -535,6 +542,7 @@ def _run_replicate_request(client, model: APIModel, payload: dict, api_key: str,
                             else 'Generating with Replicate ...')
             last_status = state
         if state == 'succeeded':
+            _check_cancelled(cancel_requested)
             return prediction
         if state in {'failed', 'canceled'}:
             raise ExternalAPIError(
@@ -548,6 +556,9 @@ def _run_replicate_request(client, model: APIModel, payload: dict, api_key: str,
         if not get_url:
             raise ExternalAPIError('Replicate did not return a prediction status URL.')
         time.sleep(0.75)
+        if cancel_requested():
+            _cancel_replicate(client, urls.get('cancel'), headers)
+            raise ExternalAPICancelled('Replicate generation was cancelled.')
         prediction = _response_json(client.get(get_url, headers=headers), api_key)
 
     urls = prediction.get('urls') or {}
@@ -577,30 +588,48 @@ def extract_image_urls(value) -> List[str]:
     return urls
 
 
-def _download_image(client, url: str) -> np.ndarray:
+def _download_image(client, url: str, cancel_requested=None) -> np.ndarray:
     import httpx
 
+    _check_cancelled(cancel_requested)
+    too_large = 'External API image exceeds the 64 MB download limit.'
     if url.startswith('data:image/'):
+        start = url.find(',') + 1
+        if not start:
+            raise ExternalAPIError('External API returned an invalid image data URI.')
+        if len(url) - start > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
+            raise ExternalAPIError(too_large)
         try:
-            encoded = url.split(',', 1)[1]
-            data = base64.b64decode(encoded, validate=True)
-        except (IndexError, ValueError) as exc:
+            decoded = base64.b64decode(url[start:], validate=True)
+        except ValueError as exc:
             raise ExternalAPIError('External API returned an invalid image data URI.') from exc
+        if len(decoded) > MAX_IMAGE_BYTES:
+            raise ExternalAPIError(too_large)
+        data = io.BytesIO(decoded)
     else:
+        data = io.BytesIO()
         try:
-            response = client.get(url)
-            response.raise_for_status()
+            with client.stream('GET', url) as response:
+                response.raise_for_status()
+                length = response.headers.get('content-length', '')
+                if length.isdecimal() and int(length) > MAX_IMAGE_BYTES:
+                    raise ExternalAPIError(too_large)
+                for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                    _check_cancelled(cancel_requested)
+                    if data.tell() + len(chunk) > MAX_IMAGE_BYTES:
+                        raise ExternalAPIError(too_large)
+                    data.write(chunk)
         except httpx.HTTPError as exc:
             raise ExternalAPIError('Could not download an image returned by the external API.') from exc
-        if len(response.content) > 64 * 1024 * 1024:
-            raise ExternalAPIError('External API image exceeds the 64 MB download limit.')
-        data = response.content
 
+    _check_cancelled(cancel_requested)
     try:
-        with Image.open(io.BytesIO(data)) as image:
-            return np.asarray(image.convert('RGB'), dtype=np.uint8)
-    except (OSError, ValueError) as exc:
+        with data, Image.open(data) as image:
+            pixels = np.asarray(image.convert('RGB'), dtype=np.uint8)
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
         raise ExternalAPIError('External API returned an invalid image file.') from exc
+    _check_cancelled(cancel_requested)
+    return pixels
 
 
 def generate_images(model_key: str, api_key: str, prompt: str, width: int, height: int,
@@ -623,8 +652,7 @@ def generate_images(model_key: str, api_key: str, prompt: str, width: int, heigh
     try:
         with httpx.Client(timeout=timeout, follow_redirects=True) as client:
             for index, payload in enumerate(requests):
-                if cancel_requested():
-                    raise ExternalAPICancelled('External API generation was cancelled.')
+                _check_cancelled(cancel_requested)
                 status_callback(
                     f'Submitting API request {index + 1}/{len(requests)} to {model.provider} ...')
                 if model.provider == PROVIDER_FAL:
@@ -635,6 +663,7 @@ def generate_images(model_key: str, api_key: str, prompt: str, width: int, heigh
                     response = _run_replicate_request(
                         client, model, payload, api_key, cancel_requested, status_callback)
 
+                _check_cancelled(cancel_requested)
                 urls = extract_image_urls(response)
                 if not urls:
                     raise ExternalAPIError(
@@ -643,7 +672,7 @@ def generate_images(model_key: str, api_key: str, prompt: str, width: int, heigh
                     if len(images) >= num_images:
                         break
                     status_callback(f'Downloading image {len(images) + 1}/{num_images} ...')
-                    images.append(_download_image(client, url))
+                    images.append(_download_image(client, url, cancel_requested))
     except httpx.HTTPError as exc:
         raise ExternalAPIError(
             f'Network error while contacting {model.provider}.') from exc

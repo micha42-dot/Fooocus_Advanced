@@ -3,6 +3,7 @@ import json
 import math
 import os
 import statistics
+import sys
 from collections import defaultdict
 
 import numpy as np
@@ -37,13 +38,29 @@ def summarize(records):
 def compare_images(reference_path, candidate_path):
     if not os.path.isfile(reference_path) or not os.path.isfile(candidate_path):
         return None
-    reference = np.asarray(Image.open(reference_path).convert('RGB'), dtype=np.float32)
-    candidate = np.asarray(Image.open(candidate_path).convert('RGB'), dtype=np.float32)
-    if reference.shape != candidate.shape:
+    try:
+        with Image.open(reference_path) as reference, Image.open(candidate_path) as candidate:
+            if reference.size != candidate.size:
+                return None
+            width, height = reference.size
+            # Bound temporary arrays to about half a megapixel, even for wide panoramas.
+            rows = max(1, (512 * 1024) // width)
+            absolute_error = squared_error = 0
+            for top in range(0, height, rows):
+                box = (0, top, width, min(height, top + rows))
+                delta = np.array(reference.crop(box).convert('RGB'), dtype=np.int32)
+                delta -= np.asarray(candidate.crop(box).convert('RGB'))
+                np.abs(delta, out=delta)
+                absolute_error += int(delta.sum(dtype=np.int64))
+                np.square(delta, out=delta)
+                squared_error += int(delta.sum(dtype=np.int64))
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        print(f'Skipping image comparison for {reference_path} and {candidate_path}: {exc}', file=sys.stderr)
         return None
-    mse = float(np.mean((reference - candidate) ** 2))
+    count = width * height * 3
+    mse = squared_error / count
     return {
-        'mae': float(np.mean(np.abs(reference - candidate))),
+        'mae': absolute_error / count,
         'psnr': float('inf') if mse == 0 else 20.0 * math.log10(255.0 / math.sqrt(mse)),
     }
 

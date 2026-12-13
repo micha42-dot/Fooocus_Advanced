@@ -26,6 +26,25 @@ def _append_child_history(directory, ready, proceed):
 
 
 class TestExternalAPILog(unittest.TestCase):
+    def test_unavailable_history_keeps_saved_images_and_fallback_copies(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(private_logger.modules.config, 'path_outputs', directory), \
+                patch.object(private_logger.args_manager.args, 'disable_image_log', False), \
+                patch.object(private_logger, 'write_history', side_effect=PermissionError('locked')), \
+                patch('builtins.print') as report:
+            pixels = np.full((8, 8, 3), 123, dtype=np.uint8)
+            image = private_logger.log(pixels, [], output_format='png')
+            copy = private_logger.persist_image_copy(image, 'png', [], None)
+            self.assertNotEqual(image, copy)
+            for path in (image, copy):
+                with Image.open(path) as saved:
+                    np.testing.assert_array_equal(saved, pixels)
+            self.assertIn('could not update log.html', str(report.call_args))
+            with patch.object(Image.Image, 'save', side_effect=OSError('disk full')), \
+                    self.assertRaisesRegex(OSError, 'disk full'):
+                private_logger.log(pixels, [], output_format='png')
+            self.assertEqual(len(list(Path(directory).rglob('*.png'))), 2)
+
     def test_image_and_fallback_copies_survive_repeated_names(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

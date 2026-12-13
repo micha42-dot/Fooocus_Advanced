@@ -362,7 +362,7 @@ class TestComposition(unittest.TestCase):
                     controlnet_canny_path=None, controlnet_cpds_path=None, denoising_strength=1,
                     final_scheduler_name='test', goals=[], switch=1, loras=[], tiled=False, use_expansion=False,
                     preparation_steps=1, show_intermediate_results=False, persist_image=False,
-                    get_sampling_step_count=lambda *args: 1, images_to_enhance=[], image_compositions=[],
+                    get_sampling_step_count=lambda *args: 1, images_to_enhance=[], enhance_sources=[],
                     performance_metrics=types.SimpleNamespace(record_stage=Mock()),
                     ldm_patched=types.SimpleNamespace(modules=types.SimpleNamespace(
                         model_management=types.SimpleNamespace(InterruptProcessingException=Interrupted))))
@@ -399,7 +399,7 @@ class TestComposition(unittest.TestCase):
         self.assertLess(source.index("label='Aspect Ratios'"), source.index("label='Compose with boxes'"))
         self.assertLess(source.index("label='Compose with boxes'"), source.index("label='Image Number'"))
         self.assertIn('ctrls += enhance_ctrls\n        ctrls += [composition_data]', source)
-        self.assertIn('+ lora_ctrls + [composition_data]', source)
+        self.assertIn('api_creativity, composition_data]', source)
 
     def test_generation_completion_has_no_frontend_only_barrier(self):
         """Gradio 3.41 only dispatches trigger_after from backend status events."""

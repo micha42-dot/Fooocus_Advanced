@@ -886,7 +886,8 @@ with shared.gradio_root:
                             gr.update(visible=has_refiner and is_api),
                         )
 
-                    def base_model_changed(base_name, refiner_name, current_aspect, current_performance):
+                    def base_model_changed(base_name, refiner_name, current_aspect, current_performance,
+                                           reset_api_refiner=False):
                         family = model_families.detect_model_family(
                             base_name,
                             modules.config.paths_checkpoints,
@@ -896,7 +897,7 @@ with shared.gradio_root:
                             refiner_name = 'None'
                         else:
                             refiner_name = external_api.select_refiner_for_base(
-                                base_name, refiner_name, reset_api_refiner=True)
+                                base_name, refiner_name, reset_api_refiner=reset_api_refiner)
                         api_group_update, refiner_switch_update, api_refine_update = \
                             update_model_controls(base_name, refiner_name)
                         aspect_choices, aspect_value = get_aspect_ratio_state(
@@ -912,8 +913,10 @@ with shared.gradio_root:
                             gr.update(choices=performance_choices, value=performance_value),
                         )
 
-                    base_model.change(
-                        base_model_changed,
+                    # Reset the refiner only for a manual switch to API mode.
+                    base_model.input(
+                        lambda base, refiner, aspect, performance: base_model_changed(
+                            base, refiner, aspect, performance, reset_api_refiner=True),
                         inputs=[
                             base_model, refiner_model,
                             aspect_ratios_selection, performance_selection,
@@ -1035,12 +1038,13 @@ with shared.gradio_root:
                     queue=False,
                     show_progress=False)
 
-                def api_provider_changed(provider):
+                def api_provider_changed(provider, current_model):
                     is_fal = provider == external_api.PROVIDER_FAL
                     choices = external_api.get_model_choices(provider)
-                    default_model = external_api.resolve_model(provider, choices[0])
+                    selected = current_model if current_model in choices else choices[0]
+                    default_model = external_api.resolve_model(provider, selected)
                     return (
-                        gr.update(choices=choices, value=choices[0]),
+                        gr.update(choices=choices, value=selected),
                         gr.update(visible=is_fal),
                         gr.update(visible=not is_fal),
                         gr.update(visible=is_fal),
@@ -1054,7 +1058,7 @@ with shared.gradio_root:
 
                 api_provider.change(
                     api_provider_changed,
-                    inputs=api_provider,
+                    inputs=[api_provider, api_model],
                     outputs=[
                         api_model, fal_api_key, replicate_api_key, api_do_not_store,
                         api_enhance_prompt, api_creativity, api_key_status,
@@ -1535,7 +1539,9 @@ with shared.gradio_root:
                              base_model, refiner_model, refiner_switch, sampler_name, scheduler_name, vae_name,
                              seed_random, image_seed, inpaint_engine, inpaint_engine_state,
                              inpaint_mode] + enhance_inpaint_mode_ctrls + [generate_button,
-                             load_parameter_button] + freeu_ctrls + lora_ctrls + [composition_data]
+                             load_parameter_button] + freeu_ctrls + lora_ctrls + [
+                                 api_provider, api_model, api_refine_strength, api_enhance_prompt,
+                                 api_creativity, composition_data]
 
         for dimension_control in (aspect_ratios_selection, overwrite_width, overwrite_height):
             dimension_control.change(fn=None, inputs=[aspect_ratios_selection, overwrite_width, overwrite_height],

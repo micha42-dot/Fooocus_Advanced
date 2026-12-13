@@ -1,14 +1,15 @@
+import ast
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
-from modules import config, flags, hash_cache, meta_parser, private_logger
+from modules import config, external_api, flags, hash_cache, meta_parser, model_families, private_logger
 
 
 class TestMetadataImport(unittest.TestCase):
@@ -65,6 +66,58 @@ class TestMetadataImport(unittest.TestCase):
                     if scheme == flags.MetadataScheme.FOOOCUS:
                         controls = meta_parser.load_parameter_button_click(json.dumps(raw), False, '')
                         self.assertEqual(controls[23:26], [self.names[1], self.names[0], .63])
+
+    def test_api_history_load_and_follow_up_callbacks_preserve_provider_model_and_refiner(self):
+        source = Path(__file__).resolve().parents[1] / 'webui.py'
+        tree = ast.parse(source.read_bytes())
+        callbacks = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in (
+            'api_provider_changed', 'update_model_controls', 'base_model_changed')]
+        scope = dict(gr=meta_parser.gr, modules=meta_parser.modules, external_api=external_api,
+                     model_families=model_families, render_api_key_status=Mock(),
+                     get_aspect_ratio_state=Mock(return_value=([], 'square')),
+                     get_performance_state=Mock(return_value=([], 'Speed')))
+        exec(compile(ast.Module(body=callbacks, type_ignores=[]), str(source), 'exec'), scope)
+        outputs = next(node.value for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                       and getattr(node.targets[0], 'id', '') == 'load_data_outputs')
+        self.assertEqual([node.id for node in outputs.right.elts], [
+            'api_provider', 'api_model', 'api_refine_strength', 'api_enhance_prompt', 'api_creativity', 'composition_data'])
+        for provider, key, refiner, strength in (
+                (external_api.PROVIDER_REPLICATE, 'replicate:dreamina-v3.1', self.names[1], .45),
+                (external_api.PROVIDER_FAL, 'fal:krea-v2-large', 'None', .25)):
+            fields = external_api.get_generation_metadata(provider, key, refiner, strength)
+            data = {k: v for _, k, v in fields}
+            data.update(base_model=external_api.API_BASE_MODEL, refiner_model=refiner, version='test',
+                        api_creativity='high', api_enhance_prompt=False, fal_api_key='do not import')
+            controls = meta_parser.load_parameter_button_click(json.dumps(data), False, '')
+            self.assertNotIn('do not import', str(controls))
+            self.assertEqual(controls[23:25], [external_api.API_BASE_MODEL, refiner])
+            self.assertEqual(controls[-6], provider)
+            model = controls[-5]
+            self.assertEqual(model['value'], external_api.get_model(key).label)
+            self.assertEqual(model['choices'], external_api.get_model_choices(provider))
+            self.assertEqual(controls[-4:-1], [strength, False, 'high'])
+            self.assertEqual(scope['api_provider_changed'](provider, model['value'])[0]['value'], model['value'])
+            updated = scope['base_model_changed'](*controls[23:25], 'square', 'Speed')
+            self.assertEqual(updated[1]['value'], refiner)
+            self.assertEqual(updated[3]['visible'], refiner != 'None')
+            manual = scope['base_model_changed'](*controls[23:25], 'square', 'Speed', reset_api_refiner=True)
+            self.assertEqual(manual[1]['value'], 'None')
+
+    def test_local_import_preserves_api_controls_and_unknown_provider_model_is_rejected(self):
+        updates = meta_parser.load_parameter_button_click(dict(base_model=self.names[0]), False, '')
+        self.assertEqual(updates[-6:-1], [meta_parser.gr.update()] * 5)
+        with self.assertRaises(meta_parser.gr.Error):
+            meta_parser.load_parameter_button_click(dict(
+                base_model=external_api.API_BASE_MODEL, api_provider=external_api.PROVIDER_REPLICATE,
+                api_model='Krea 2 Large'), False, '')
+
+    def test_refined_api_image_recovers_hashed_local_checkpoint(self):
+        data = dict(generation_source='External API', base_model='model',
+                    base_model_hash=hash_cache.sha256_from_cache(self.root / 'checkpoints' / self.names[1]),
+                    api_provider=external_api.PROVIDER_FAL, api_model='Krea 2 Large', api_refine_strength=.55)
+        controls = meta_parser.load_parameter_button_click(json.dumps(data), False, '')
+        self.assertEqual(controls[23:25], [external_api.API_BASE_MODEL, self.names[1]])
+        self.assertEqual(controls[-4], .55)
 
     def test_ambiguous_names_warn_and_never_pick_first_match(self):
         data = dict(base_model='model', refiner_model='model', refiner_model_hash='0123456789',

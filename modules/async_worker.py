@@ -652,6 +652,10 @@ def worker(queue):
                     async_task.api_model,
                     async_task.refiner_model_name,
                     async_task.api_refine_strength))
+                d.extend([
+                    ('Provider Prompt Enhancement', 'api_enhance_prompt', async_task.api_enhance_prompt),
+                    ('Krea Creativity', 'api_creativity', async_task.api_creativity),
+                ])
 
             if 'enhance_object_count' in task:
                 d.extend([
@@ -976,8 +980,11 @@ def worker(queue):
             height = async_task.overwrite_height
         return steps, switch, width, height
 
-    def prepare_prompt_tasks(async_task, prompt, negative_prompt, image_number, disable_seed_increment, use_style):
+    def prepare_prompt_tasks(async_task, prompt, negative_prompt, image_number, disable_seed_increment, use_style,
+                             source_task=None):
         """Resolve arrays, wildcards and styles once, in the local pipeline's seeded order."""
+        inherit_positive = source_task is not None and prompt == async_task.prompt
+        inherit_negative = source_task is not None and negative_prompt == async_task.negative_prompt
         prompts = remove_empty_str([safe_str(p) for p in prompt.splitlines()], default='')
         negative_prompts = remove_empty_str([safe_str(p) for p in negative_prompt.splitlines()], default='')
         prompt = prompts[0]
@@ -992,27 +999,29 @@ def worker(queue):
                                                           lora_filenames=lora_filenames)
         loras += async_task.performance_loras
         tasks = []
-        for i in range(image_number):
-            if disable_seed_increment:
-                task_seed = async_task.seed % (constants.MAX_SEED + 1)
+        indices = [source_task['image_index']] if source_task is not None else range(image_number)
+        for i in indices:
+            if source_task is not None:
+                task_seed = source_task['task_seed']
             else:
-                task_seed = (async_task.seed + i) % (constants.MAX_SEED + 1)  # randint is inclusive, % is not
+                task_seed = (async_task.seed + (0 if disable_seed_increment else i)) % (constants.MAX_SEED + 1)
+            task_rng = random.Random(task_seed)
 
-            task_rng = random.Random(task_seed)  # may bind to inpaint noise in the future
-            task_prompt = apply_wildcards(prompt, task_rng, i, async_task.read_wildcards_in_order)
-            task_prompt = apply_arrays(task_prompt, i)
-            task_negative_prompt = apply_wildcards(negative_prompt, task_rng, i, async_task.read_wildcards_in_order)
-            task_extra_positive_prompts = [apply_wildcards(pmt, task_rng, i, async_task.read_wildcards_in_order) for pmt
-                                           in
-                                           extra_positive_prompts]
-            task_extra_negative_prompts = [apply_wildcards(pmt, task_rng, i, async_task.read_wildcards_in_order) for pmt
-                                           in
-                                           extra_negative_prompts]
+            def resolve(text):
+                return apply_wildcards(text, task_rng, i, async_task.read_wildcards_in_order)
+
+            # Preserve the base RNG order. Enhance overrides must not re-roll inherited fields.
+            task_prompt = source_task['task_prompt'] if inherit_positive else apply_arrays(resolve(prompt), i)
+            task_negative_prompt = source_task['task_negative_prompt'] if inherit_negative else resolve(negative_prompt)
+            task_extra_positive_prompts = (source_task['log_positive_prompt'].split('\n')[1:] if inherit_positive
+                                           else [resolve(p) for p in extra_positive_prompts])
+            task_extra_negative_prompts = (source_task['log_negative_prompt'].split('\n')[1:] if inherit_negative
+                                           else [resolve(p) for p in extra_negative_prompts])
 
             positive_basic_workloads = []
             negative_basic_workloads = []
 
-            task_styles = async_task.style_selections.copy()
+            task_styles = (source_task['styles'] if source_task is not None else async_task.style_selections).copy()
             if use_style:
                 placeholder_replaced = False
 
@@ -1040,7 +1049,7 @@ def worker(queue):
             negative_basic_workloads = remove_empty_str(negative_basic_workloads, default=task_negative_prompt)
 
             tasks.append(dict(
-                task_seed=task_seed,
+                image_index=i, task_seed=task_seed,
                 task_prompt=task_prompt,
                 task_negative_prompt=task_negative_prompt,
                 positive=positive_basic_workloads,
@@ -1060,7 +1069,7 @@ def worker(queue):
 
     def process_prompt(async_task, prompt, negative_prompt, base_model_additional_loras, image_number, disable_seed_increment, use_expansion, use_style,
                        use_synthetic_refiner, current_progress, advance_progress=False,
-                       base_model_name=None, refiner_model_name=None):
+                       base_model_name=None, refiner_model_name=None, source_task=None):
         if async_task.base_model_name == external_api.API_BASE_MODEL and base_model_name is None:
             base_model_name = async_task.refiner_model_name
             refiner_model_name = 'None'
@@ -1068,7 +1077,7 @@ def worker(queue):
             current_progress += 1
         progressbar(async_task, current_progress, 'Loading models ...')
         tasks, loras, has_prompt = prepare_prompt_tasks(
-            async_task, prompt, negative_prompt, image_number, disable_seed_increment, use_style)
+            async_task, prompt, negative_prompt, image_number, disable_seed_increment, use_style, source_task)
         use_expansion = use_expansion and has_prompt
         pipeline.refresh_everything(refiner_model_name=refiner_model_name or async_task.refiner_model_name,
                                     base_model_name=base_model_name or async_task.base_model_name,
@@ -1313,7 +1322,7 @@ def worker(queue):
         return uov_input_image, skip_prompt_processing, steps
 
     def prepare_enhance_prompt(prompt: str, fallback_prompt: str, translate: bool, prompt_type: str):
-        if safe_str(prompt) == '' or len(remove_empty_str([safe_str(p) for p in prompt.splitlines()], default='')) == 0:
+        if prompt == fallback_prompt or not any(safe_str(p) for p in prompt.splitlines()):
             prompt = fallback_prompt
         else:
             if translate:
@@ -1334,7 +1343,7 @@ def worker(queue):
                         prompt, negative_prompt, final_scheduler_name, goals, height, img, mask,
                         preparation_steps, steps, switch, tiled, total_count, use_expansion, use_style,
                         use_synthetic_refiner, width, show_intermediate_results=True, persist_image=True,
-                        deferred_output=None):
+                        deferred_output=None, source_task=None):
         base_model_additional_loras = []
         inpaint_head_model_path = None
         inpaint_parameterized = inpaint_engine != 'None'  # inpaint_engine = None, improve detail
@@ -1371,7 +1380,7 @@ def worker(queue):
         # positive and negative conditioning aren't available here anymore, process prompt again
         tasks_enhance, use_expansion, loras, current_progress = process_prompt(
             async_task, prompt, negative_prompt, base_model_additional_loras, 1, True,
-            use_expansion, use_style, use_synthetic_refiner, current_progress)
+            use_expansion, use_style, use_synthetic_refiner, current_progress, source_task=source_task)
         task_enhance = tasks_enhance[0]
         # TODO could support vary, upscale and CN in the future
         # if 'cn' in goals:
@@ -1400,7 +1409,8 @@ def worker(queue):
     def enhance_upscale(all_steps, async_task, base_progress, callback, controlnet_canny_path, controlnet_cpds_path,
                         current_task_id, denoising_strength, done_steps_inpainting, done_steps_upscaling, enhance_steps,
                         prompt, negative_prompt, final_scheduler_name, height, img, preparation_steps, tiled,
-                        total_count, use_expansion, use_style, use_synthetic_refiner, width, persist_image=True):
+                        total_count, use_expansion, use_style, use_synthetic_refiner, width, persist_image=True,
+                        source_task=None):
         # reset inpaint worker to prevent tensor size issues and not mix upscale and inpainting
         inpaint_worker.current_task = None
 
@@ -1418,7 +1428,8 @@ def worker(queue):
                     controlnet_cpds_path, current_progress, current_task_id, denoising_strength, False,
                     'None', 0.0, 0.0, prompt, negative_prompt, final_scheduler_name,
                     goals_enhance, height, img, None, preparation_steps, steps, switch, tiled, total_count,
-                    use_expansion, use_style, use_synthetic_refiner, width, persist_image=persist_image)
+                    use_expansion, use_style, use_synthetic_refiner, width, persist_image=persist_image,
+                    source_task=source_task)
 
             except ldm_patched.modules.model_management.InterruptProcessingException:
                 async_task.interrupted = True
@@ -1459,9 +1470,9 @@ def worker(queue):
                 cancel_requested=lambda: async_task.last_stop is not False,
                 status_callback=lambda message: progressbar(async_task, current_progress, message),
             )
-            # A provider may finish polling just as the user skips the current image.
-            if async_task.last_stop == 'skip':
-                raise external_api.ExternalAPICancelled('API image skipped.')
+            # Stop/Skip can arrive just as the provider returns the decoded image.
+            if async_task.last_stop is not False:
+                raise external_api.ExternalAPICancelled('API image cancelled.')
             return generated[0]
         except external_api.ExternalAPICancelled:
             manager = ldm_patched.modules.model_management
@@ -1759,7 +1770,7 @@ def worker(queue):
         steps, _, _, _ = apply_overrides(async_task, async_task.steps, height, width)
 
         images_to_enhance = []
-        image_compositions = []
+        enhance_sources = []
         if 'enhance' in goals:
             async_task.image_number = 1
             images_to_enhance += [async_task.enhance_input_image]
@@ -1888,7 +1899,9 @@ def worker(queue):
                                        (current_task_id + 1))
                 if async_task.should_enhance:
                     images_to_enhance.extend(imgs)
-                    image_compositions.extend([async_task.composition_metadata] * len(imgs))
+                    # Pair successful images with their source even after Skip. The finally
+                    # block releases conditioning before Enhance starts.
+                    enhance_sources.extend([(task, async_task.composition_metadata)] * len(imgs))
                 del imgs
 
             except ldm_patched.modules.model_management.InterruptProcessingException:
@@ -1942,7 +1955,8 @@ def worker(queue):
             if api_mode:
                 height, width = img.shape[:2]
             async_task.enhance_image_index = index
-            async_task.composition_metadata = image_compositions[index] if index < len(image_compositions) else None
+            # A standalone Enhance upload has no generated source.
+            source_task, async_task.composition_metadata = enhance_sources[index] if enhance_sources else (None, None)
             async_task.enhance_stats[index] = 0
             enhancement_image_start_time = time.perf_counter()
 
@@ -1957,7 +1971,7 @@ def worker(queue):
                     all_steps, async_task, base_progress, callback, controlnet_canny_path, controlnet_cpds_path,
                     current_task_id, denoising_strength, done_steps_inpainting, done_steps_upscaling, enhance_steps,
                     async_task.prompt, async_task.negative_prompt, final_scheduler_name, height, img, preparation_steps,
-                    tiled, total_count, use_expansion, use_style, use_synthetic_refiner, width, persist_image)
+                    tiled, total_count, use_expansion, use_style, use_synthetic_refiner, width, persist_image, source_task=source_task)
                 async_task.enhance_stats[index] += len(async_task.results) - results_before
 
                 if exception_result == 'continue':
@@ -2052,7 +2066,8 @@ def worker(queue):
                             enhance_inpaint_engine, respective_field, enhance_inpaint_strength,
                             enhance_prompt, enhance_negative_prompt, final_scheduler_name, goals_enhance, height, img, object_mask,
                             preparation_steps, enhance_steps, switch, tiled, total_count, use_expansion, use_style,
-                            use_synthetic_refiner, width, persist_image=persist_image, deferred_output=deferred_output)
+                            use_synthetic_refiner, width, persist_image=persist_image, deferred_output=deferred_output,
+                            source_task=source_task)
                         deferred_output['task']['enhance_separate_objects'] = bool(separate_objects)
                         deferred_output['task']['enhance_object_count'] = object_index + 1
 
@@ -2100,7 +2115,7 @@ def worker(queue):
                     current_task_id, denoising_strength, done_steps_inpainting, done_steps_upscaling, enhance_steps,
                     last_enhance_prompt, last_enhance_negative_prompt, final_scheduler_name, height, img,
                     preparation_steps, tiled, total_count, use_expansion, use_style, use_synthetic_refiner,
-                    width, persist_image)
+                    width, persist_image, source_task=source_task)
                 async_task.enhance_stats[index] += len(async_task.results) - results_before
                 
                 if exception_result == 'continue':

@@ -28,13 +28,14 @@ class TestExternalAPIWorker(unittest.TestCase):
         cls.functions = compile(ast.Module(body=functions, type_ignores=[]), str(path), 'exec')
         cls.refinement = compile(ast.Module(body=[loop], type_ignores=[]), str(path), 'exec')
 
-    def test_api_and_refiner_share_multiline_wildcards_styles_and_seeds(self):
+    def prompt_worker(self):
         from modules import config, constants, sdxl_styles, util
 
         root = Path(__file__).resolve().parents[1]
         path = root / 'modules' / 'async_worker.py'
         functions = [node for node in ast.walk(ast.parse(path.read_bytes()))
-                     if isinstance(node, ast.FunctionDef) and node.name in ('prepare_prompt_tasks', 'process_prompt')]
+                     if isinstance(node, ast.FunctionDef) and node.name in (
+                         'prepare_prompt_tasks', 'process_prompt', 'prepare_enhance_prompt', 'process_enhance')]
         functions.append(next(node for node in ast.parse((root / 'extras/expansion.py').read_bytes()).body
                               if isinstance(node, ast.FunctionDef) and node.name == 'safe_str'))
         pipeline = Mock()
@@ -51,6 +52,43 @@ class TestExternalAPIWorker(unittest.TestCase):
                                seed=42, style_selections=[sdxl_styles.random_style_name], performance_selection=None,
                                performance_loras=[], loras=[], read_wildcards_in_order=False, vae_name='Default',
                                clip_skip=2, cfg_scale=4)
+        return env, task
+
+    def test_enhance_uses_source_seed_array_position_and_style_after_skip(self):
+        import inspect
+
+        env, task = self.prompt_worker()
+        task.prompt, task.negative_prompt = '[[fox,owl,cat]]', 'fog\nblur'
+        task.freeu_enabled = task.translate_prompts = False
+        render = Mock(return_value=([None], [], 1))
+        env.update(process_task=render, apply_tomesd=Mock(), patch_samplers=Mock())
+        enhance = env['process_enhance']
+        args = dict.fromkeys(inspect.signature(enhance).parameters)
+        args.update(async_task=task, prompt='', negative_prompt='', goals=[], current_progress=0,
+                    use_expansion=False, use_style=True, inpaint_engine='None')
+        for fixed_seed in (False, True):
+            sources, _, _ = env['prepare_prompt_tasks'](task, task.prompt, task.negative_prompt, 3, fixed_seed, True)
+            for index in (0, 2):
+                source = sources[index]
+                enhance(**dict(args, source_task=source))
+                result = render.call_args.args[14]
+                self.assertEqual(result['task_seed'], 42 if fixed_seed else 42 + index)
+                self.assertEqual(result['task_prompt'].strip(), ['fox', 'owl', 'cat'][index])
+                self.assertEqual(result['styles'], source['styles'])
+                self.assertEqual(result['negative'], source['negative'])
+                self.assertEqual(result['positive'], source['positive'])
+            enhance(**dict(args, source_task=sources[2], prompt='[[white,black,gold]]'))
+            result = render.call_args.args[14]
+            self.assertEqual(result['task_prompt'].strip(), 'gold')
+            self.assertEqual(result['styles'], sources[2]['styles'])
+            self.assertEqual(result['negative'], sources[2]['negative'])
+        enhance(**args)  # Standalone Enhance input.
+        self.assertEqual(render.call_args.args[14]['task_prompt'], 'fox')
+
+    def test_api_and_refiner_share_multiline_wildcards_styles_and_seeds(self):
+        from modules import config, sdxl_styles
+
+        env, task = self.prompt_worker()
         colors = 'red blue green gold black white orange pink'.split()
         with tempfile.TemporaryDirectory() as root, patch.multiple(
                 config, path_wildcards=root, wildcard_filenames=['color.txt'], lora_filenames=['fine.safetensors']):
@@ -85,9 +123,9 @@ class TestExternalAPIWorker(unittest.TestCase):
 
         def provider(seed, cancel_requested, **kwargs):
             events.append(('request', seed))
-            if seed == 1 and outcome in ('stop', 'skip', 'late-skip'):
-                task.last_stop = 'skip' if outcome == 'late-skip' else outcome
-                if outcome != 'late-skip' and cancel_requested():
+            if seed == 1 and outcome in ('stop', 'skip', 'late-skip', 'late-stop'):
+                task.last_stop = outcome.removeprefix('late-')
+                if not outcome.startswith('late-') and cancel_requested():
                     raise external_api.ExternalAPICancelled(outcome)
             if seed == 1 and outcome == 'error':
                 raise external_api.ExternalAPIError('provider unavailable')
@@ -128,8 +166,8 @@ class TestExternalAPIWorker(unittest.TestCase):
                 env['generate_direct_api_images'](task, prompts, 'fixture', 80, 64)
 
         with patch.object(external_api, 'generate_images', side_effect=provider):
-            if outcome in ('error', 'stop'):
-                error = external_api.ExternalAPICancelled if outcome == 'stop' else external_api.ExternalAPIError
+            if outcome in ('error', 'stop', 'late-stop'):
+                error = external_api.ExternalAPIError if outcome == 'error' else external_api.ExternalAPICancelled
                 with self.assertRaises(error):
                     run()
             else:
@@ -138,13 +176,13 @@ class TestExternalAPIWorker(unittest.TestCase):
 
     def test_completed_results_are_saved_before_any_subsequent_request(self):
         for refine in (False, True):
-            for outcome in ('error', 'stop', 'skip', 'late-skip', 'complete'):
+            for outcome in ('error', 'stop', 'skip', 'late-skip', 'late-stop', 'complete'):
                 with self.subTest(outcome=outcome, refine=refine):
                     events, manager = self.exercise(outcome, refine)
                     expected = [('request', 0), ('save', 0), ('request', 1)]
                     if outcome == 'complete':
                         expected.append(('save', 1))
-                    if outcome not in ('error', 'stop'):
+                    if outcome not in ('error', 'stop', 'late-stop'):
                         expected.extend([('request', 2), ('save', 2)])
                     self.assertEqual(events, expected)
                     if outcome in ('skip', 'late-skip'):

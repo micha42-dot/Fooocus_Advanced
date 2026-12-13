@@ -1,8 +1,13 @@
+import base64
+import io
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+import httpx
+from PIL import Image
 
 from modules import external_api
 
@@ -149,6 +154,75 @@ class TestExternalAPIModels(unittest.TestCase):
                 'https://replicate.delivery/two.png',
             ],
         )
+
+
+class TestAPIDownloads(unittest.TestCase):
+    def test_limit_with_and_without_content_length(self):
+        for declared in (True, False):
+            chunks = []
+
+            def body():
+                for i in range(4):
+                    chunks.append(i)
+                    yield b'x' * 65536
+
+            def reply(request):
+                headers = {'Content-Length': str(4 * 65536)} if declared else {}
+                return httpx.Response(200, content=body(), headers=headers)
+
+            with self.subTest(declared=declared), patch.object(external_api, 'MAX_IMAGE_BYTES', 65536), \
+                    httpx.Client(transport=httpx.MockTransport(reply)) as client:
+                with self.assertRaisesRegex(external_api.ExternalAPIError, 'download limit'):
+                    external_api._download_image(client, 'https://example.invalid/test')
+                self.assertEqual(chunks, [] if declared else [0, 1])
+
+    def test_valid_stream_and_data_uri_and_decoded_size_limit(self):
+        buffer = io.BytesIO()
+        Image.new('RGB', (4, 3), 'red').save(buffer, 'PNG')
+        data = buffer.getvalue()
+        url = 'data:image/png;base64,' + base64.b64encode(data).decode()
+        with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, content=data))) as client:
+            for source in ('https://example.invalid/test', url):
+                result = external_api._download_image(client, source)
+                self.assertEqual(result.shape, (3, 4, 3))
+                self.assertEqual(result[0, 0].tolist(), [255, 0, 0])
+                with patch.object(external_api, 'MAX_IMAGE_BYTES', len(data) - 1):
+                    with self.assertRaisesRegex(external_api.ExternalAPIError, 'download limit'):
+                        external_api._download_image(client, source)
+
+    def test_cancel_during_stream_does_not_read_to_end(self):
+        seen = []
+
+        def body():
+            for i in range(5):
+                seen.append(i)
+                yield b'x' * 65536
+
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=body()))
+        with httpx.Client(transport=transport) as client, self.assertRaises(external_api.ExternalAPICancelled):
+            external_api._download_image(client, 'https://example.invalid/test', lambda: len(seen) == 2)
+        self.assertEqual(seen, [0, 1])
+
+    def test_cancel_on_final_status_never_fetches_result(self):
+        for model in ('replicate:dreamina-v3.1', 'fal:dreamina-v3.1'):
+            requests = []
+            status_url = 'https://example.invalid/status'
+
+            def reply(request):
+                requests.append(request.method)
+                if request.method == 'POST':
+                    return httpx.Response(200, json=dict(status='starting', urls={'get': status_url},
+                                                         status_url=status_url, response_url='https://example.invalid/result'))
+                self.assertEqual(str(request.url), status_url)
+                return httpx.Response(200, json={'status': 'succeeded' if model.startswith('replicate') else 'COMPLETED',
+                                                 'output': 'https://example.invalid/image'})
+
+            client = httpx.Client(transport=httpx.MockTransport(reply))
+            with self.subTest(model=model), patch.object(httpx, 'Client', return_value=client), \
+                    patch.object(external_api.time, 'sleep'), self.assertRaises(external_api.ExternalAPICancelled):
+                external_api.generate_images(model, 'fixture', 'tree', 512, 512, 1, 42, 'png',
+                                             cancel_requested=lambda: len(requests) >= 2)
+            self.assertEqual(requests, ['POST', 'GET'])
 
 
 class TestExternalAPIKeyStorage(unittest.TestCase):

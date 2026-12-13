@@ -10,6 +10,7 @@ import fooocus_version
 import gradio as gr
 import modules.config
 import modules.sdxl_styles
+from modules import external_api
 from PIL import Image
 from modules.flags import MetadataScheme, Performance, Steps
 from modules.flags import SAMPLERS, CIVITAI_NO_KARRAS
@@ -128,6 +129,8 @@ def load_parameter_button_click(raw_metadata: dict | str, is_generating: bool, i
     for i in range(modules.config.default_max_lora_number):
         get_lora(f'lora_combined_{i + 1}', f'LoRA {i + 1}', loaded_parameter_dict, results, performance_filename)
 
+    get_api_settings(loaded_parameter_dict, results)
+
     # Old images/presets must clear a previous layout instead of silently reusing it.
     try:
         results.append(serialize_composition(loaded_parameter_dict.get(
@@ -136,6 +139,36 @@ def load_parameter_button_click(raw_metadata: dict | str, is_generating: bool, i
         results.append(EMPTY_COMPOSITION)
 
     return results
+
+
+def get_api_settings(data, results):
+    # History uses model labels. Resolve them against the recorded provider before
+    # updating either dropdown. Credentials and storage preferences stay local.
+    if data.get('base_model') != external_api.API_BASE_MODEL:
+        results.extend(gr.update() for _ in range(5))
+        return
+    provider, name = data.get('api_provider'), data.get('api_model')
+    if provider not in external_api.PROVIDERS or not isinstance(name, str):
+        raise gr.Error('Missing API provider or model in the imported settings.')
+    try:
+        model = external_api.resolve_model(provider, name)
+    except external_api.ExternalAPIError as exc:
+        raise gr.Error('The API model in these settings is unavailable for this provider.') from exc
+    strength = data.get('api_refine_strength', .25)
+    try:
+        strength = float(strength)
+        if not .05 <= strength <= .6:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        gr.Warning('Invalid API refine strength. Using 0.25.')
+        strength = .25
+    enhance = data.get('api_enhance_prompt')
+    creativity = data.get('api_creativity')
+    results.extend([
+        provider, gr.update(choices=external_api.get_model_choices(provider), value=model.label),
+        strength, enhance if isinstance(enhance, bool) else True,
+        creativity if creativity in ('raw', 'low', 'medium', 'high') else 'medium',
+    ])
 
 
 def get_str(key: str, fallback: str | None, source_dict: dict, results: list, default=None) -> str | None:
@@ -637,7 +670,12 @@ class FooocusMetadataParser(MetadataParser):
             for entry in loras:
                 if isinstance(entry, (tuple, list)) and len(entry) == 3 and isinstance(entry[0], str):
                     hashes[entry[0]].append(entry[2])
-        return _resolve_models(metadata.copy(), hashes)
+        data = _resolve_models(metadata.copy(), hashes)
+        if metadata.get('generation_source') == 'External API':
+            # Refined Fooocus images store the local checkpoint and its hash as base.
+            data['refiner_model'] = data.get('base_model') or 'None'
+            data['base_model'] = external_api.API_BASE_MODEL
+        return data
 
     def to_string(self, metadata: list) -> str:
         for li, (label, key, value) in enumerate(metadata):

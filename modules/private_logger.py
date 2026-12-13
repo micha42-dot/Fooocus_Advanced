@@ -69,14 +69,24 @@ def log(img, metadata, metadata_parser: MetadataParser | None = None, output_for
     if args_manager.args.disable_image_log:
         return local_temp_filename
 
-    return write_history(date_string, local_temp_filename, only_name, metadata, task)
+    return _record_saved_image(date_string, local_temp_filename, only_name, metadata, task)
 
 
 def persist_image_copy(source, output_format, metadata, task):
     with open(source, 'rb') as original:
         with _new_image_file(modules.config.path_outputs, output_format) as (date, target, name, destination):
             shutil.copyfileobj(original, destination)
-    return write_history(date, target, name, metadata, task)
+    return _record_saved_image(date, target, name, metadata, task)
+
+
+def _record_saved_image(date, path, name, metadata, task):
+    # The image has already been closed successfully. A busy or unreadable
+    # history file must not discard this result or stop the remaining batch.
+    try:
+        write_history(date, path, name, metadata, task)
+    except (OSError, UnicodeError) as exc:
+        print(f'[History] Saved {path}, but could not update log.html: {exc}')
+    return path
 
 
 def write_history(date_string, local_temp_filename, only_name, metadata, task):
@@ -147,7 +157,7 @@ def write_history(date_string, local_temp_filename, only_name, metadata, task):
     item += "</td>"
     item += "</tr></table></div>\n\n"
 
-    with FileLock(html_name + '.lock'):
+    with FileLock(html_name + '.lock', timeout=5):
         middle_part = ''
         if os.path.exists(html_name):
             with open(html_name, encoding='utf-8') as previous:

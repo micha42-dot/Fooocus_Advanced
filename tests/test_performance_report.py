@@ -13,6 +13,35 @@ from tools.performance_report import compare, compare_images, summarize, workloa
 
 
 class TestPerformanceReport(unittest.TestCase):
+    def test_stripes_match_full_precision_metrics_with_partial_last_block(self):
+        rng = np.random.default_rng(42)
+        a = rng.integers(0, 256, (1067, 509, 3), dtype=np.uint8)
+        b = rng.integers(0, 256, a.shape, dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = [os.path.join(directory, name) for name in ('a.png', 'b.png')]
+            Image.fromarray(a).save(first)
+            Image.fromarray(b).save(second)
+            score = compare_images(first, second)
+            delta = a.astype(float) - b
+            self.assertAlmostEqual(score['mae'], np.mean(np.abs(delta)))
+            self.assertAlmostEqual(score['psnr'], 20 * np.log10(255 / np.sqrt(np.mean(delta ** 2))))
+            self.assertEqual(compare_images(first, first), dict(mae=0., psnr=float('inf')))
+
+    def test_bad_image_does_not_discard_timings_or_remaining_pairs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            broken, intact = [os.path.join(directory, name) for name in ('broken.png', 'intact.png')]
+            with open(broken, 'wb') as target:
+                target.write(b'corrupt')
+            Image.new('RGB', (4, 4), 'red').save(intact)
+            base = dict(label='base', workload={'steps': 30}, total_seconds=10, status='complete',
+                        images=[{'path': intact}, {'path': intact}])
+            candidate = dict(base, label='new', total_seconds=5, images=[{'path': broken}, {'path': intact}])
+            with patch('sys.stderr') as report:
+                _, _, speedup, scores = compare([base, candidate], 'base', 'new')
+                self.assertIn('broken.png', str(report.write.call_args_list))
+            self.assertEqual(speedup, 2)
+            self.assertEqual(len(scores), 1)
+
     def test_benchmark_separates_api_models_styles_and_layouts_without_logging_prompts(self):
         task = SimpleNamespace(
             prompt='private text', negative_prompt='private negative', seed=42, style_selections=['Random Style'],

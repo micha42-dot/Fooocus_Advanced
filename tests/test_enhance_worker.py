@@ -67,7 +67,7 @@ class TestEnhanceWorker(unittest.TestCase):
             async_task=self.task, current_task_id=-1, current_progress=0, base_progress=0,
             preparation_steps=0, all_steps=10, enhance_steps=10, done_steps_upscaling=0,
             done_steps_inpainting=0, active_enhance_tabs=1, enhance_uov_after=False, total_count=1,
-            index=0, img=np.zeros((40, 80, 3), dtype=np.uint8), height=40, width=80,
+            index=0, source_task=None, img=np.zeros((40, 80, 3), dtype=np.uint8), height=40, width=80,
             time=types.SimpleNamespace(perf_counter=lambda: 0), progressbar=Mock(),
             generate_mask_from_image=Mock(side_effect=lambda *a, **k:
                                          (self.masks[0] | self.masks[1], 2, 2, 2, self.masks)),
