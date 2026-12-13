@@ -11,6 +11,14 @@ def prepare_noise(latent_image, seed, noise_inds=None):
     creates random noise given a latent image and a seed.
     optional arg skip can be used to skip and discard x number of noise generations for a given seed
     """
+    if isinstance(seed, (list, tuple)):
+        if len(seed) != latent_image.shape[0]:
+            raise ValueError('The number of seeds must match the latent batch size.')
+        noise = torch.empty(latent_image.shape, dtype=latent_image.dtype, device='cpu')
+        for item, tile_seed in zip(noise, seed):
+            item.normal_(generator=torch.Generator(device='cpu').manual_seed(int(tile_seed)))
+        return noise
+
     generator = torch.manual_seed(seed)
     if noise_inds is None:
         return torch.randn(latent_image.size(), dtype=latent_image.dtype, layout=latent_image.layout, generator=generator, device="cpu")

@@ -24,7 +24,6 @@ def load_file_from_url(
     """
     domain = os.environ.get("HF_MIRROR", "https://huggingface.co").rstrip('/')
     url = str.replace(url, "https://huggingface.co", domain, 1)
-    os.makedirs(model_dir, exist_ok=True)
     if not file_name:
         parts = urlparse(url)
         file_name = os.path.basename(parts.path)
@@ -35,6 +34,7 @@ def load_file_from_url(
                 'Automatic model downloads are disabled and a required file is missing: '
                 f'{cached_file}'
             )
+        os.makedirs(os.path.dirname(cached_file), exist_ok=True)
         print(f'Downloading: "{url}" to {cached_file}\n')
         from torch.hub import download_url_to_file
         download_url_to_file(url, cached_file, progress=progress)

@@ -2,6 +2,7 @@ import torch
 # import pytorch_lightning as pl
 import torch.nn.functional as F
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ldm_patched.ldm.modules.distributions.distributions import DiagonalGaussianDistribution
@@ -9,6 +10,20 @@ from ldm_patched.ldm.modules.distributions.distributions import DiagonalGaussian
 from ldm_patched.ldm.util import instantiate_from_config
 from ldm_patched.ldm.modules.ema import LitEma
 import ldm_patched.modules.ops
+
+
+_posterior_mode = ContextVar('vae_posterior_mode', default=False)
+
+
+@contextmanager
+def use_posterior_mode():
+    """Keep encoding deterministic across VAE sub-batches and low-memory retries."""
+    token = _posterior_mode.set(True)
+    try:
+        yield
+    finally:
+        _posterior_mode.reset(token)
+
 
 class DiagonalGaussianRegularizer(torch.nn.Module):
     def __init__(self, sample: bool = True):
@@ -21,7 +36,7 @@ class DiagonalGaussianRegularizer(torch.nn.Module):
     def forward(self, z: torch.Tensor) -> Tuple[torch.Tensor, dict]:
         log = dict()
         posterior = DiagonalGaussianDistribution(z)
-        if self.sample:
+        if self.sample and not _posterior_mode.get():
             z = posterior.sample()
         else:
             z = posterior.mode()

@@ -134,13 +134,13 @@ For a controlled comparison, generate the same prompt, seed and settings with la
 python tools/performance_report.py outputs/performance.jsonl --baseline baseline --candidate optimized
 ```
 
-The report shows median runtime, peak VRAM, speedup and, while the generated files still exist, pixel MAE and PSNR between matching outputs.
+The report shows median runtime, peak VRAM, speedup and, while the generated files still exist, pixel MAE and PSNR between matching outputs. Speedup uses completed runs with matching workloads. Stopped runs and runs with skipped images are excluded. Schema 2 records include styles, hashes of resolved prompts and composition layouts, and the provider and model for API jobs. Older logs remain readable. Record a fresh baseline to compare against schema 2 runs.
 
 ### Tiled SDXL Detail Upscale 2.0
 
 The 2.0 upscaler distributes SDXL tiles evenly across the complete image instead of leaving an oversized final overlap. Actual neighboring regions determine complementary raised-cosine blend masks, with stronger confidence toward each tile center to suppress doubled details.
 
-Before compositing, each generated tile is anchored to the source image's low-frequency color and illumination while retaining its diffusion-generated high-frequency texture. Reflection padding avoids repeated border pixels, and coordinate-derived seeds keep every region reproducible even if automatic VRAM fallback changes the batch size.
+Before compositing, each generated tile is anchored to the source image's low-frequency color and illumination while retaining its diffusion-generated high-frequency texture. Reflection padding avoids repeated border pixels. Detail tiles use the VAE posterior mean and coordinate-derived random streams so that VRAM retries preserve the noise for each region. Earlier versions can produce different results for the same seed. GPU rounding and adaptive solver steps can still vary with batch size.
 
 ### Compose with boxes
 

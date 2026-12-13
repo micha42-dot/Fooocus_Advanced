@@ -4,7 +4,7 @@ volumes:
 services:
   app:
     build: .
-    image: ghcr.io/mashb1t/fooocus
+    image: ghcr.io/micha42-dot/fooocus_advanced:edge
     ports:
      - "7865:7865"
     environment:

@@ -1,4 +1,5 @@
-import sys
-import pathlib
+from unittest.mock import patch
 
-sys.path.append(pathlib.Path(f'{__file__}/../modules').parent.resolve())
+# Application imports during discovery must see Fooocus arguments on CPU-only machines.
+with patch('sys.argv', ['fooocus-tests', '--always-cpu']):
+    import args_manager

@@ -199,3 +199,11 @@ def make_blend_mask(tile_height: int, tile_width: int, y: int, x: int,
     if confidence_power != 1.0:
         mask = np.power(mask, confidence_power)
     return np.maximum(mask, 1e-6)
+
+
+def finish_tile_blend(accumulator, weights):
+    """Normalize in place once both full-resolution buffers are no longer needed."""
+    np.maximum(weights, 1e-6, out=weights)
+    np.divide(accumulator, weights, out=accumulator)
+    np.clip(accumulator, 0, 255, out=accumulator)
+    return accumulator.astype(np.uint8)

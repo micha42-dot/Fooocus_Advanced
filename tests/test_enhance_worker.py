@@ -84,6 +84,23 @@ class TestEnhanceWorker(unittest.TestCase):
     def run_loop(self):
         exec(self.code, self.env)
 
+    def test_refiner_uses_effective_steps_for_each_sampling_pass(self):
+        tree = ast.parse(self.path.read_bytes())
+        overrides = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                         and node.name == 'apply_overrides')
+        namespace = {}
+        exec(compile(ast.Module(body=[overrides], type_ignores=[]), str(self.path), 'exec'), namespace)
+        task = types.SimpleNamespace(steps=30, refiner_switch=.8, overwrite_width=-1, overwrite_height=-1)
+        for requested, forced, absolute, expected in (
+            (30, -1, -1, (30, 24)), (30, 12, -1, (12, 10)), (30, 60, -1, (60, 48)),
+            (18, -1, -1, (18, 14)), (30, 12, 8, (12, 8)), (30, 12, 24, (12, 12)),
+        ):
+            with self.subTest(requested=requested, forced=forced, absolute=absolute):
+                task.overwrite_step = forced
+                task.overwrite_switch = absolute
+                result = namespace['apply_overrides'](task, requested, 800, 600)
+                self.assertEqual(result, (*expected, 600, 800))
+
     def test_gallery_keeps_grid_after_grouping_finished_enhancements(self):
         path = self.path.parents[1] / 'webui.py'
         tree = ast.parse(path.read_text(encoding='utf-8'))
@@ -100,7 +117,6 @@ class TestEnhanceWorker(unittest.TestCase):
 
         self.task.enhance_ctrls *= 2
         self.task.output_format = 'png'
-        self.task.images_to_enhance_count = 1
         self.env.update(active_enhance_tabs=2, total_count=2, all_steps=20)
         namespace = dict(log=private_logger.log, persist_image_copy=private_logger.persist_image_copy)
         exec(compile(ast.Module(body=self.log_functions, type_ignores=[]), str(self.path), 'exec'), namespace)
@@ -111,28 +127,39 @@ class TestEnhanceWorker(unittest.TestCase):
                                            persist_image=persist_image)]
 
         self.env.update(save_and_log=save, yield_result=lambda task, paths, *a, **kw: task.results.extend(paths))
-        for last_detected in (False, True):
-            with self.subTest(last_detected=last_detected), tempfile.TemporaryDirectory() as directory:
+        for first_detected, last_detected in ((False, False), (True, False), (True, True)):
+            with self.subTest(first=first_detected, last=last_detected), tempfile.TemporaryDirectory() as directory:
                 output = Path(directory) / 'outputs'
                 temp = Path(directory) / 'temp'
                 self.task.results = []
-                self.task.pending_enhanced_image = None
+                self.task.pending_enhanced_images = {}
+                self.task.enhance_image_index = None
                 self.env['current_task_id'] = -1
                 first, last = self.masks
                 self.env['generate_mask_from_image'] = Mock(side_effect=[
-                    (first, 1, 1, 1, [first]),
+                    (first, 1, 1, 1, [first]) if first_detected else (first * 0, 0, 0, 0, []),
                     (last, 1, 1, 1, [last]) if last_detected else (last * 0, 0, 0, 0, [])])
                 with patch.object(private_logger.modules.config, 'path_outputs', str(output)), \
                      patch.object(private_logger.modules.config, 'temp_path', str(temp)), \
                      patch.object(private_logger.args_manager.args, 'disable_image_log', False):
+                    # Two generated images. The second may still be waiting when the job ends.
+                    for mask in self.masks:
+                        self.task.results.extend(save(self.task, [mask], persist_image=False))
+                    second_base = Path(self.task.results[1]).read_bytes()
+                    self.task.enhance_image_index = 0
                     self.run_loop()
-                    latest = Path(self.task.results[-1])
+                    first_result_index = -1 if first_detected else 0
+                    latest = Path(self.task.results[first_result_index])
                     self.assertTrue(latest.is_relative_to(output if last_detected else temp))
                     encoded = latest.read_bytes()
-                    namespace['persist_last_enhancement'](self.task)
-                    namespace['persist_last_enhancement'](self.task)
-                final = Path(self.task.results[-1])
-                self.assertEqual(list(output.rglob('*.png')), [final])
+                    persist = namespace['persist_last_enhancement']
+                    persist(self.task, 0)
+                    persist(self.task)
+                    persist(self.task)
+                final = Path(self.task.results[first_result_index])
+                second = Path(self.task.results[1])
+                self.assertEqual(set(output.rglob('*.png')), {final, second})
+                self.assertEqual(second.read_bytes(), second_base)
                 self.assertEqual(final.read_bytes(), encoded)
                 self.assertIn('<summary>Negative</summary>fog', final.with_name('log.html').read_text(encoding='utf-8'))
 
@@ -153,6 +180,23 @@ class TestEnhanceWorker(unittest.TestCase):
         self.assertEqual(1, len(self.saved))
         self.assertTrue(np.all(self.saved[0][self.masks[0] > 0] == 1))
         self.assertTrue(np.all(self.saved[0][self.masks[1] > 0] == 0))
+        self.assertEqual('break', self.env['exception_result'])
+
+    def test_stop_prevents_the_next_mask_detection_even_after_an_empty_tab(self):
+        self.task.enhance_ctrls *= 3
+        mask = self.masks[0] * 0
+
+        def detect(*args, **kwargs):
+            self.task.last_stop = 'stop'
+            return mask, 0, 0, 0, []
+
+        detector = Mock(side_effect=detect)
+        self.env.update(generate_mask_from_image=detector, active_enhance_tabs=3, total_count=3)
+        self.run_loop()
+        detector.assert_called_once()
+        detector.reset_mock()
+        self.run_loop()
+        detector.assert_not_called()
         self.assertEqual('break', self.env['exception_result'])
 
     def test_skip_before_first_object_saves_nothing_and_clears_skip(self):

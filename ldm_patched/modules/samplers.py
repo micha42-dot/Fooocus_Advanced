@@ -550,7 +550,7 @@ class KSAMPLER(Sampler):
             if isinstance(seed, (list, tuple)):
                 model_k.noise = torch.cat([
                     torch.randn([1] + list(noise.shape[1:]),
-                                generator=torch.manual_seed(int(item_seed) + 1), device="cpu")
+                                generator=torch.Generator(device='cpu').manual_seed(int(item_seed) + 1), device="cpu")
                     for item_seed in seed
                 ], dim=0).to(noise.dtype).to(noise.device)
             else:

@@ -1,14 +1,68 @@
+import json
 import os
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 
-from tools.performance_report import compare_images, summarize, workload_key
+from modules import external_api, performance_metrics
+from tools.performance_report import compare, compare_images, summarize, workload_key
 
 
 class TestPerformanceReport(unittest.TestCase):
+    def test_benchmark_separates_api_models_styles_and_layouts_without_logging_prompts(self):
+        task = SimpleNamespace(
+            prompt='private text', negative_prompt='private negative', seed=42, style_selections=['Random Style'],
+            composition=None, translate_prompts=False, read_wildcards_in_order=False, disable_seed_increment=False,
+            base_model_name=external_api.API_BASE_MODEL, api_model='model-one', api_provider='provider',
+            api_enhance_prompt=False, api_creativity='medium', api_refine_strength=.3, fal_api_key='api-secret',
+            refiner_model_name='local', refiner_swap_method='joint', performance_selection=SimpleNamespace(value='Speed'),
+            aspect_ratios_selection='1024x1024', image_number=1, steps=30, sampler_name='euler', scheduler_name='normal',
+            cfg_scale=4, clip_skip=2, vae_name='Default', loras=[], input_image_checkbox=False,
+            uov_method='disabled', enhance_checkbox=False)
+
+        def run(label='new', text='private resolved'):
+            metrics = performance_metrics.GenerationMetrics(task, label)
+            with patch.object(performance_metrics, 'current_metrics', return_value=metrics):
+                performance_metrics.record_prompts([dict(task_seed=42, styles=['Comic'], positive=[text], negative=[])])
+                if task.composition:
+                    performance_metrics.record_composition(task.composition)
+            result = metrics.finish('complete')
+            result['total_seconds'] = 20 if label == 'base' else 5
+            self.assertNotIn('private', json.dumps(result))
+            self.assertNotIn('api-secret', json.dumps(result))
+            return result
+
+        base = run('base')
+        self.assertEqual(compare([base, run()], 'base', 'new')[2], 4)
+        self.assertIsNone(compare([base, run(text='changed')], 'base', 'new')[2])
+        for field, value in (('api_model', 'model-two'), ('api_provider', 'another'),
+                             ('style_selections', []), ('api_refine_strength', .5)):
+            with self.subTest(field=field), patch.object(task, field, value):
+                self.assertIsNone(compare([base, run()], 'base', 'new')[2])
+        task.base_model_name = 'local'
+        task.composition = dict(enabled=True, boxes=[dict(x=0, y=0, w=.5, h=1, prompt='private box')])
+        base = run('base')
+        task.api_model = 'ignored'
+        self.assertEqual(workload_key(base), workload_key(run()))
+        task.composition['boxes'][0]['x'] = .5
+        self.assertIsNone(compare([base, run()], 'base', 'new')[2])
+
+    def test_speedup_requires_shared_completed_workloads(self):
+        def run(label, steps, seconds, status='complete'):
+            return dict(label=label, workload={'steps': steps}, total_seconds=seconds, status=status)
+
+        records = [run('base', 60, 100), run('new', 4, 1),
+                   run('base', 4, 1, 'error'), run('new', 60, 1, 'cancelled')]
+        self.assertIsNone(compare(records, 'base', 'new')[2])
+        records.extend([run('base', 10, 4), run('base', 10, 8), run('new', 10, 3),
+                        run('base', 20, 20), run('new', 20, 5)])
+        # Per-workload factors are 6/3 and 20/5, independent of repetition count.
+        self.assertEqual(compare(records, 'base', 'new')[2], 3.0)
+
     def test_summarizes_completed_runs(self):
         records = [
             {'status': 'complete', 'total_seconds': 4.0, 'peak_vram_mb': 1000},

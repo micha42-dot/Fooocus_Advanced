@@ -1,6 +1,6 @@
-# Fooocus on Docker
+# Fooocus Advanced on Docker
 
-The docker image is based on NVIDIA CUDA 12.4 and PyTorch 2.1, see [Dockerfile](Dockerfile) and [requirements_docker.txt](requirements_docker.txt) for details.
+Fooocus Advanced uses NVIDIA CUDA 12.8.1 and PyTorch 2.10.0. The examples build your checkout locally using the same `edge` tag as the container workflow on `main`. [Dockerfile](Dockerfile) · [PyTorch requirements](requirements_docker.txt)
 
 ## Requirements
 
@@ -14,7 +14,7 @@ The docker image is based on NVIDIA CUDA 12.4 and PyTorch 2.1, see [Dockerfile](
 ### Running with Docker Compose
 
 1. Clone this repository
-2. Run the docker container with `docker compose up`.
+2. Build and run the checked-out revision with `docker compose up --build`.
 
 When rebuilding an existing installation after dependency or Dockerfile changes, rebuild without the layer cache first:
 
@@ -27,7 +27,10 @@ Docker may otherwise reuse the old `pip install` layer. In particular, adding or
 
 ### Running with Docker
 
+Run both commands from the repository root.
+
 ```sh
+docker build -t ghcr.io/micha42-dot/fooocus_advanced:edge .
 docker run -p 7865:7865 -v fooocus-data:/content/data -it \
 --gpus all \
 -e CMDARGS=--listen \
@@ -44,13 +47,17 @@ docker run -p 7865:7865 -v fooocus-data:/content/data -it \
 -e path_clip_vision=/content/data/models/clip_vision/ \
 -e path_fooocus_expansion=/content/data/models/prompt_expansion/fooocus_expansion/ \
 -e path_outputs=/content/app/outputs/ \
-ghcr.io/lllyasviel/fooocus
+ghcr.io/micha42-dot/fooocus_advanced:edge
 ```
 ### Running with Podman
 
+Run both commands from the repository root.
+
 ```sh
+podman build -t ghcr.io/micha42-dot/fooocus_advanced:edge .
 podman run -p 7865:7865 -v fooocus-data:/content/data -it \
---security-opt=no-new-privileges --cap-drop=ALL --security-opt label=type:nvidia_container_t --device=nvidia.com/gpu=all \
+--security-opt=no-new-privileges --cap-drop=ALL --cap-add=CHOWN --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID \
+--security-opt label=type:nvidia_container_t --device=nvidia.com/gpu=all \
 -e CMDARGS=--listen \
 -e DATADIR=/content/data \
 -e config_path=/content/data/config.txt \
@@ -65,26 +72,12 @@ podman run -p 7865:7865 -v fooocus-data:/content/data -it \
 -e path_clip_vision=/content/data/models/clip_vision/ \
 -e path_fooocus_expansion=/content/data/models/prompt_expansion/fooocus_expansion/ \
 -e path_outputs=/content/app/outputs/ \
-ghcr.io/lllyasviel/fooocus
+ghcr.io/micha42-dot/fooocus_advanced:edge
 ```
 
 When you see the message  `Use the app with http://0.0.0.0:7865/` in the console, you can access the URL in your browser.
 
 Your models and outputs are stored in the `fooocus-data` volume, which, depending on OS, is stored in `/var/lib/docker/volumes/` (or `~/.local/share/containers/storage/volumes/` when using `podman`).
-
-## Building the container locally
-
-Clone the repository first, and open a terminal in the folder.
-
-Build with `docker`:
-```sh
-docker build . -t fooocus
-```
-
-Build with `podman`:
-```sh
-podman build . -t fooocus
-```
 
 ## Details
 

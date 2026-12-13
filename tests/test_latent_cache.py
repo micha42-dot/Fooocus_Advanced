@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -10,6 +11,14 @@ class FakeVAE:
 
 
 class TestLatentCache(unittest.TestCase):
+    def test_oversized_latent_skips_cpu_copy(self):
+        cache = LatentCache(8)
+        samples = torch.ones(3)
+        with patch.object(samples, 'detach') as detach:
+            cache.put(FakeVAE(), torch.zeros(1), 'regular', samples)
+        detach.assert_not_called()
+        self.assertEqual(cache.current_bytes, 0)
+
     def test_reuses_latent_and_returns_a_copy(self):
         cache = LatentCache(1024 * 1024)
         vae = FakeVAE()

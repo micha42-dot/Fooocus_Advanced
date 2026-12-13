@@ -36,10 +36,6 @@ def get_task(*args):
     return worker.AsyncTask(args=args)
 
 def generate_clicked(task: worker.AsyncTask):
-    import ldm_patched.modules.model_management as model_management
-
-    with model_management.interrupt_processing_mutex:
-        model_management.interrupt_processing = False
     # outputs=[progress_html, progress_window, progress_gallery, gallery]
 
     if len(task.args) == 0:
@@ -53,7 +49,7 @@ def generate_clicked(task: worker.AsyncTask):
         gr.update(visible=False, value=None), \
         gr.update(visible=False)
 
-    worker.async_tasks.append(task)
+    worker.async_tasks.submit(task)
 
     while not finished:
         time.sleep(0.01)
@@ -194,16 +190,19 @@ with shared.gradio_root:
 
                     def stop_clicked(currentTask):
                         import ldm_patched.modules.model_management as model_management
-                        currentTask.last_stop = 'stop'
-                        if (currentTask.processing):
-                            model_management.interrupt_current_processing()
+                        with model_management.interrupt_processing_mutex:
+                            currentTask.last_stop = 'stop'
+                            worker.async_tasks.cancel_pending(currentTask)
+                            if currentTask.processing:
+                                model_management.interrupt_current_processing()
                         return currentTask
 
                     def skip_clicked(currentTask):
                         import ldm_patched.modules.model_management as model_management
-                        currentTask.last_stop = 'skip'
-                        if (currentTask.processing):
-                            model_management.interrupt_current_processing()
+                        with model_management.interrupt_processing_mutex:
+                            currentTask.last_stop = 'skip'
+                            if currentTask.processing:
+                                model_management.interrupt_current_processing()
                         return currentTask
 
                     stop_button.click(stop_clicked, inputs=currentTask, outputs=currentTask, queue=False, show_progress=False, _js='cancelGenerateForever')
@@ -1706,7 +1705,7 @@ with shared.gradio_root:
             modules.meta_parser.load_parameter_button_click,
             inputs=[prompt, state_is_generating, inpaint_mode],
             outputs=load_data_outputs,
-            queue=False,
+            queue=True,
             show_progress=False,
         ).then(fn=lambda value: None, inputs=composition_data, outputs=[], queue=False,
                _js='(value) => { window.fooocusComposition.load(value, true); return [value]; }').then(
@@ -1717,18 +1716,17 @@ with shared.gradio_root:
             show_progress=False,
         )
 
-        def trigger_metadata_import(file, state_is_generating):
+        def trigger_metadata_import(file, state_is_generating, current_inpaint_mode):
             parameters, metadata_scheme = modules.meta_parser.read_info_from_image(file)
             if parameters is None:
-                print('Could not find metadata in the image!')
-                parsed_parameters = {}
-            else:
-                metadata_parser = modules.meta_parser.get_metadata_parser(metadata_scheme)
-                parsed_parameters = metadata_parser.to_json(parameters)
+                gr.Warning('No generation metadata found in this image.')
+                return [gr.update() for _ in load_data_outputs]
+            metadata_parser = modules.meta_parser.get_metadata_parser(metadata_scheme)
+            parsed_parameters = metadata_parser.to_json(parameters)
+            return modules.meta_parser.load_parameter_button_click(parsed_parameters, state_is_generating, current_inpaint_mode)
 
-            return modules.meta_parser.load_parameter_button_click(parsed_parameters, state_is_generating, inpaint_mode)
-
-        metadata_import_button.click(trigger_metadata_import, inputs=[metadata_input_image, state_is_generating], outputs=load_data_outputs, queue=False, show_progress=True) \
+        metadata_import_button.click(trigger_metadata_import, inputs=[metadata_input_image, state_is_generating, inpaint_mode],
+                                     outputs=load_data_outputs, queue=True, show_progress=True) \
             .then(fn=lambda value: None, inputs=composition_data, outputs=[], queue=False,
                   _js='(value) => { window.fooocusComposition.load(value, true); return [value]; }') \
             .then(style_sorter.sort_styles, inputs=style_selections, outputs=style_selections, queue=False, show_progress=False) \

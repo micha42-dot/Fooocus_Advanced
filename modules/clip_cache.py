@@ -71,10 +71,10 @@ class ClipConditionCache:
             self._misses += 1
 
         result = encode()
-        stored = _clone_condition(result)
-        stored_size = _condition_size(stored)
+        stored_size = _condition_size(result)
         if stored_size > self.max_bytes:
             return result
+        stored = _clone_condition(result)
 
         with self._lock:
             previous = self._entries.pop(key, None)

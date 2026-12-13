@@ -1,6 +1,9 @@
+import ast
 import json
+import math
 import re
 from abc import ABC, abstractmethod
+from collections import defaultdict, deque
 from pathlib import Path
 
 import fooocus_version
@@ -11,7 +14,7 @@ from PIL import Image
 from modules.flags import MetadataScheme, Performance, Steps
 from modules.flags import SAMPLERS, CIVITAI_NO_KARRAS
 from modules.hash_cache import sha256_from_cache
-from modules.util import quote, unquote, extract_styles_from_prompt, is_json, get_file_from_folder_list
+from modules.util import quote, unquote, extract_styles_from_prompt, get_file_from_folder_list, HASH_SHA256_LENGTH
 from modules.composition import EMPTY_COMPOSITION, CompositionError, serialize_composition
 
 re_param_code = r'\s*(\w[\w \-/]+):\s*("(?:\\.|[^\\"])+"|[^,]*)(?:,|$)'
@@ -19,11 +22,63 @@ re_param = re.compile(re_param_code)
 re_imagesize = re.compile(r"^(\d+)x(\d+)$")
 
 
+def _sequence(value):
+    # Older images and presets store Python list/tuple literals, newer clients can send JSON arrays.
+    if isinstance(value, str):
+        if len(value) > 65536:
+            raise ValueError('Metadata field too long')
+        value = ast.literal_eval(value)
+    if not isinstance(value, (tuple, list)):
+        raise ValueError('Expected a list or tuple')
+    return value
+
+
+def _numbers(value, count):
+    values = _sequence(value)
+    if len(values) != count or any(type(v) not in (int, float, str) for v in values):
+        raise ValueError('Invalid numeric metadata')
+    numbers = [float(v) for v in values]
+    if not all(math.isfinite(v) for v in numbers):
+        raise ValueError('Non-finite metadata')
+    return numbers
+
+
+def _resolution(value):
+    width, height = _sequence(value)
+    # Presets use a tuple of decimal strings.
+    if not all(type(v) in (str, int) and str(v).isdecimal() and int(v) > 0 for v in (width, height)):
+        raise ValueError('Invalid image dimensions')
+    return int(width), int(height)
+
+
+def _with_import_defaults(data):
+    # The logger omits inactive options. A full import must clear them in the previous UI state.
+    return {
+        'guidance_mode': 'Standard',
+        'pag_scale': modules.config.default_pag_scale,
+        'deep_cache_profile': 'off',
+        'tomesd_profile': 'off',
+        'clip_skip': 1,
+        'adaptive_cfg': modules.config.default_cfg_tsnr,
+        'refiner_model': 'None',
+        'refiner_switch': modules.config.default_refiner_switch,
+        'refiner_swap_method': modules.flags.refiner_swap_method,
+        'overwrite_switch': -1,
+        'vae': modules.flags.default_vae,
+        **data,
+    }
+
+
 def load_parameter_button_click(raw_metadata: dict | str, is_generating: bool, inpaint_mode: str):
     loaded_parameter_dict = raw_metadata
     if isinstance(raw_metadata, str):
         loaded_parameter_dict = json.loads(raw_metadata)
-    assert isinstance(loaded_parameter_dict, dict)
+        if not isinstance(loaded_parameter_dict, dict):
+            raise ValueError('Expected a metadata object')
+        if 'base_model_hash' in loaded_parameter_dict:
+            loaded_parameter_dict = FooocusMetadataParser().to_json(loaded_parameter_dict)
+        elif 'version' in loaded_parameter_dict:
+            loaded_parameter_dict = _with_import_defaults(loaded_parameter_dict)
 
     results = [len(loaded_parameter_dict) > 0]
 
@@ -33,7 +88,7 @@ def load_parameter_button_click(raw_metadata: dict | str, is_generating: bool, i
     get_list('styles', 'Styles', loaded_parameter_dict, results)
     performance = get_str('performance', 'Performance', loaded_parameter_dict, results)
     get_steps('steps', 'Steps', loaded_parameter_dict, results)
-    get_number('overwrite_switch', 'Overwrite Switch', loaded_parameter_dict, results)
+    get_number('overwrite_switch', 'Overwrite Switch', loaded_parameter_dict, results, cast_type=int)
     get_resolution('resolution', 'Resolution', loaded_parameter_dict, results)
     get_number('guidance_scale', 'Guidance Scale', loaded_parameter_dict, results)
     get_number('sharpness', 'Sharpness', loaded_parameter_dict, results)
@@ -84,33 +139,29 @@ def load_parameter_button_click(raw_metadata: dict | str, is_generating: bool, i
 
 
 def get_str(key: str, fallback: str | None, source_dict: dict, results: list, default=None) -> str | None:
-    try:
-        h = source_dict.get(key, source_dict.get(fallback, default))
-        assert isinstance(h, str)
-        results.append(h)
-        return h
-    except:
-        results.append(gr.update())
-        return None
+    value = source_dict.get(key, source_dict.get(fallback, default))
+    if isinstance(value, str):
+        results.append(value)
+        return value
+    results.append(gr.update())
+    return None
 
 
 def get_list(key: str, fallback: str | None, source_dict: dict, results: list, default=None):
     try:
-        h = source_dict.get(key, source_dict.get(fallback, default))
-        h = eval(h)
-        assert isinstance(h, list)
-        results.append(h)
-    except:
+        styles = _sequence(source_dict.get(key, source_dict.get(fallback, default)))
+        if not all(isinstance(style, str) for style in styles):
+            raise ValueError('Invalid style name')
+        results.append(list(styles))
+    except (ValueError, SyntaxError, TypeError, RecursionError):
         results.append(gr.update())
 
 
 def get_number(key: str, fallback: str | None, source_dict: dict, results: list, default=None, cast_type=float):
     try:
-        h = source_dict.get(key, source_dict.get(fallback, default))
-        assert h is not None
-        h = cast_type(h)
-        results.append(h)
-    except:
+        value = cast_type(source_dict.get(key, source_dict.get(fallback, default)))
+        results.append(value if math.isfinite(value) else gr.update())
+    except (ValueError, TypeError, OverflowError):
         results.append(gr.update())
 
 
@@ -128,23 +179,17 @@ def get_image_number(key: str, fallback: str | None, source_dict: dict, results:
 def get_steps(key: str, fallback: str | None, source_dict: dict, results: list, default=None):
     try:
         h = source_dict.get(key, source_dict.get(fallback, default))
-        assert h is not None
         h = int(h)
-        # if not in steps or in steps and performance is not the same
-        performance_name = source_dict.get('performance', '').replace(' ', '_').replace('-', '_').casefold()
-        performance_candidates = [key for key in Steps.keys() if key.casefold() == performance_name and Steps[key] == h]
-        if len(performance_candidates) == 0:
-            results.append(h)
-            return
-        results.append(-1)
-    except:
+        name = source_dict.get('performance', source_dict.get('Performance'))
+        results.append(-1 if name in Performance.values() and Performance(name).steps() == h else h)
+    except (ValueError, TypeError, OverflowError):
         results.append(-1)
 
 
 def get_resolution(key: str, fallback: str | None, source_dict: dict, results: list, default=None):
     try:
         h = source_dict.get(key, source_dict.get(fallback, default))
-        width, height = eval(h)
+        width, height = _resolution(h)
         formatted = modules.config.add_ratio(f'{width}*{height}')
         if formatted in modules.config.available_aspect_ratios_labels:
             results.append(formatted)
@@ -152,9 +197,9 @@ def get_resolution(key: str, fallback: str | None, source_dict: dict, results: l
             results.append(-1)
         else:
             results.append(gr.update())
-            results.append(int(width))
-            results.append(int(height))
-    except:
+            results.append(width)
+            results.append(height)
+    except (ValueError, SyntaxError, TypeError, RecursionError):
         results.append(gr.update())
         results.append(gr.update())
         results.append(gr.update())
@@ -205,11 +250,8 @@ def get_inpaint_method(key: str, fallback: str | None, source_dict: dict, result
 def get_adm_guidance(key: str, fallback: str | None, source_dict: dict, results: list, default=None):
     try:
         h = source_dict.get(key, source_dict.get(fallback, default))
-        p, n, e = eval(h)
-        results.append(float(p))
-        results.append(float(n))
-        results.append(float(e))
-    except:
+        results.extend(_numbers(h, 3))
+    except (ValueError, SyntaxError, TypeError, RecursionError, OverflowError):
         results.append(gr.update())
         results.append(gr.update())
         results.append(gr.update())
@@ -218,13 +260,8 @@ def get_adm_guidance(key: str, fallback: str | None, source_dict: dict, results:
 def get_freeu(key: str, fallback: str | None, source_dict: dict, results: list, default=None):
     try:
         h = source_dict.get(key, source_dict.get(fallback, default))
-        b1, b2, s1, s2 = eval(h)
-        results.append(True)
-        results.append(float(b1))
-        results.append(float(b2))
-        results.append(float(s1))
-        results.append(float(s2))
-    except:
+        results.extend([True, *_numbers(h, 4)])
+    except (ValueError, SyntaxError, TypeError, RecursionError, OverflowError):
         results.append(False)
         results.append(gr.update())
         results.append(gr.update())
@@ -285,6 +322,62 @@ def parse_meta_from_preset(preset_content):
             preset_prepared[meta_key] = str(preset_prepared[meta_key])
 
     return preset_prepared
+
+
+def _resolve_filename(name, filenames, folders=None, digest=None):
+    if not isinstance(name, str) or name in ('', 'None'):
+        return None
+    if name in filenames:
+        return name
+    candidates = [filename for filename in filenames if Path(filename).stem == name]
+    if len(candidates) < 2:
+        return candidates[0] if candidates else None
+
+    # Hash only ambiguous local candidates. Never open a path supplied by image metadata.
+    if (folders and isinstance(digest, str) and HASH_SHA256_LENGTH <= len(digest) <= 64
+            and re.fullmatch(r'[0-9a-fA-F]+', digest)):
+        matches = []
+        for filename in candidates:
+            path = get_file_from_folder_list(filename, folders)
+            try:
+                if sha256_from_cache(path) == digest[:HASH_SHA256_LENGTH].lower():
+                    matches.append(filename)
+            except OSError:
+                continue
+        if len(matches) == 1:
+            return matches[0]
+    gr.Warning(f'Multiple files match "{name}". Check the model and LoRA selections before generating.')
+    return None
+
+
+def _resolve_models(data, lora_hashes):
+    config = modules.config
+    for key in ('base_model', 'refiner_model'):
+        if key in data:
+            filename = _resolve_filename(data[key], config.model_filenames, config.paths_checkpoints,
+                                         data.get(f'{key}_hash'))
+            data[key] = filename or ('None' if key == 'refiner_model' else None)
+    if 'vae' in data:
+        data['vae'] = _resolve_filename(data['vae'], config.vae_filenames) or modules.flags.default_vae
+
+    # A model name can occur more than once. Pair hashes with slots in export order.
+    for index in range(1, config.default_max_lora_number + 1):
+        key = f'lora_combined_{index}'
+        if not isinstance(data.get(key), str):
+            continue
+        parts = data[key].split(' : ')
+        if len(parts) not in (2, 3):
+            continue
+        name = parts[-2]
+        hashes = lora_hashes.get(name)
+        digest = hashes.popleft() if hashes else None
+        filename = _resolve_filename(name, config.lora_filenames, config.paths_loras, digest)
+        if filename:
+            parts[-2] = filename
+            data[key] = ' : '.join(parts)
+        else:
+            del data[key]
+    return _with_import_defaults(data)
 
 
 class MetadataParser(ABC):
@@ -374,6 +467,7 @@ class A1111MetadataParser(MetadataParser):
         'base_model_hash': 'Model hash',
         'refiner_model': 'Refiner',
         'refiner_model_hash': 'Refiner hash',
+        'refiner_switch': 'Refiner switch',
         'lora_hashes': 'Lora hashes',
         'lora_weights': 'Lora weights',
         'created_by': 'User',
@@ -434,11 +528,12 @@ class A1111MetadataParser(MetadataParser):
         data['styles'] = str(found_styles)
 
         # try to load performance based on steps, fallback for direct A1111 imports
-        if 'steps' in data and 'performance' in data is None:
+        if 'steps' in data and not data.get('performance'):
             try:
                 data['performance'] = Performance.by_steps(data['steps']).value
-            except ValueError | KeyError:
-                pass
+            except (TypeError, ValueError):
+                # Preserve custom/ambiguous step counts without activating a performance LoRA.
+                data['performance'] = Performance.SPEED.value
 
         if 'sampler' in data:
             data['sampler'] = data['sampler'].replace(' Karras', '')
@@ -448,36 +543,23 @@ class A1111MetadataParser(MetadataParser):
                     data['sampler'] = k
                     break
 
-        for key in ['base_model', 'refiner_model', 'vae']:
-            if key in data:
-                if key == 'vae':
-                    self.add_extension_to_filename(data, modules.config.vae_filenames, 'vae')
-                else:
-                    self.add_extension_to_filename(data, modules.config.model_filenames, key)
-
-        lora_data = ''
-        if 'lora_weights' in data and data['lora_weights'] != '':
-            lora_data = data['lora_weights']
-        elif 'lora_hashes' in data and data['lora_hashes'] != '' and data['lora_hashes'].split(', ')[0].count(':') == 2:
-            lora_data = data['lora_hashes']
-
-        if lora_data != '':
-            for li, lora in enumerate(lora_data.split(', ')):
-                lora_split = lora.split(': ')
-                lora_name = lora_split[0]
-                lora_weight = lora_split[2] if len(lora_split) == 3 else lora_split[1]
-                for filename in modules.config.lora_filenames:
-                    path = Path(filename)
-                    if lora_name == path.stem:
-                        data[f'lora_combined_{li + 1}'] = f'{filename} : {lora_weight}'
-                        break
-
-        return data
+        hashes = defaultdict(deque)
+        for item in data.get('lora_hashes', '').split(','):
+            parts = [part.strip() for part in item.split(':')]
+            if len(parts) >= 2:
+                hashes[parts[0]].append(parts[1])
+        # Older images combine name, hash and weight in "Lora hashes".
+        weights = data.get('lora_weights') or data.get('lora_hashes', '')
+        for index, item in enumerate(weights.split(','), 1):
+            parts = [part.strip() for part in item.split(':')]
+            if len(parts) == 3 or (len(parts) == 2 and data.get('lora_weights')):
+                data[f'lora_combined_{index}'] = f'{parts[0]} : {parts[-1]}'
+        return _resolve_models(data, hashes)
 
     def to_string(self, metadata: dict) -> str:
         data = {k: v for _, k, v in metadata}
 
-        width, height = eval(data['resolution'])
+        width, height = _resolution(data['resolution'])
 
         sampler = data['sampler']
         scheduler = data['scheduler']
@@ -495,7 +577,7 @@ class A1111MetadataParser(MetadataParser):
             self.fooocus_to_a1111['guidance_scale']: data['guidance_scale'],
             self.fooocus_to_a1111['sharpness']: data['sharpness'],
             self.fooocus_to_a1111['adm_guidance']: data['adm_guidance'],
-            self.fooocus_to_a1111['base_model']: Path(data['base_model']).stem,
+            self.fooocus_to_a1111['base_model']: self.base_model_name,
             self.fooocus_to_a1111['base_model_hash']: self.base_model_hash,
 
             self.fooocus_to_a1111['performance']: data['performance'],
@@ -514,7 +596,7 @@ class A1111MetadataParser(MetadataParser):
 
         for key in ['guidance_mode', 'pag_scale', 'deep_cache_profile', 'tomesd_profile',
                     'tiled_detail_upscale', 'adaptive_cfg', 'clip_skip', 'overwrite_switch',
-                    'refiner_swap_method', 'freeu', 'composition', 'composition_method']:
+                    'refiner_switch', 'refiner_swap_method', 'freeu', 'composition', 'composition_method']:
             if key in data:
                 generation_params[self.fooocus_to_a1111[key]] = data[key]
 
@@ -543,33 +625,19 @@ class A1111MetadataParser(MetadataParser):
         negative_prompt_text = f"\nNegative prompt: {negative_prompt_resolved}" if negative_prompt_resolved else ""
         return f"{positive_prompt_resolved}{negative_prompt_text}\n{generation_params_text}".strip()
 
-    @staticmethod
-    def add_extension_to_filename(data, filenames, key):
-        for filename in filenames:
-            path = Path(filename)
-            if data[key] == path.stem:
-                data[key] = filename
-                break
-
 
 class FooocusMetadataParser(MetadataParser):
     def get_scheme(self) -> MetadataScheme:
         return MetadataScheme.FOOOCUS
 
     def to_json(self, metadata: dict) -> dict:
-        for key, value in metadata.items():
-            if value in ['', 'None']:
-                continue
-            if key in ['base_model', 'refiner_model']:
-                metadata[key] = self.replace_value_with_filename(key, value, modules.config.model_filenames)
-            elif key.startswith('lora_combined_'):
-                metadata[key] = self.replace_value_with_filename(key, value, modules.config.lora_filenames)
-            elif key == 'vae':
-                metadata[key] = self.replace_value_with_filename(key, value, modules.config.vae_filenames)
-            else:
-                continue
-
-        return metadata
+        hashes = defaultdict(deque)
+        loras = metadata.get('loras')
+        if isinstance(loras, list):
+            for entry in loras:
+                if isinstance(entry, (tuple, list)) and len(entry) == 3 and isinstance(entry[0], str):
+                    hashes[entry[0]].append(entry[2])
+        return _resolve_models(metadata.copy(), hashes)
 
     def to_string(self, metadata: list) -> str:
         for li, (label, key, value) in enumerate(metadata):
@@ -600,19 +668,6 @@ class FooocusMetadataParser(MetadataParser):
 
         return json.dumps(dict(sorted(res.items())))
 
-    @staticmethod
-    def replace_value_with_filename(key, value, filenames):
-        for filename in filenames:
-            path = Path(filename)
-            if key.startswith('lora_combined_'):
-                name, weight = value.split(' : ')
-                if name == path.stem:
-                    return f'{filename} : {weight}'
-            elif value == path.stem:
-                return filename
-
-        return None
-
 
 def get_metadata_parser(metadata_scheme: MetadataScheme) -> MetadataParser:
     match metadata_scheme:
@@ -624,45 +679,53 @@ def get_metadata_parser(metadata_scheme: MetadataScheme) -> MetadataParser:
             raise NotImplementedError
 
 
-def read_info_from_image(file) -> tuple[str | None, MetadataScheme | None]:
-    items = (file.info or {}).copy()
+def _decode_comment(comment):
+    if not isinstance(comment, bytes):
+        return comment
+    if comment.startswith(b'UNICODE\0'):
+        payload = comment[8:]
+        encoding = 'utf-16' if payload.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-16-be'
+        return payload.decode(encoding).rstrip('\0')
+    return comment.removeprefix(b'ASCII\0\0\0').decode('utf-8').rstrip('\0')
 
-    parameters = items.pop('parameters', None)
-    metadata_scheme = items.pop('fooocus_scheme', None)
-    exif = items.pop('exif', None)
 
-    if parameters is not None and is_json(parameters):
-        parameters = json.loads(parameters)
-    elif exif is not None:
-        exif = file.getexif()
-        # 0x9286 = UserComment
-        parameters = exif.get(0x9286, None)
-        # 0x927C = MakerNote
-        metadata_scheme = exif.get(0x927C, None)
-
-        if is_json(parameters):
-            parameters = json.loads(parameters)
-
+def read_info_from_image(file) -> tuple[dict | str | None, MetadataScheme | None]:
+    if file is None:
+        return None, None
+    items = file.info or {}
+    parameters = items.get('parameters')
+    scheme = items.get('fooocus_scheme')
     try:
-        metadata_scheme = MetadataScheme(metadata_scheme)
-    except ValueError:
-        metadata_scheme = None
+        if not parameters and items.get('exif'):
+            exif = file.getexif()
+            # Fooocus historically used the top-level IFD. Other writers use the Exif sub-IFD.
+            if 0x9286 not in exif and 0x8769 in exif:
+                exif = exif.get_ifd(0x8769)
+            parameters = exif.get(0x9286)
+            scheme = exif.get(0x927C)
+        parameters = _decode_comment(parameters)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None, None
 
-        # broad fallback
-        if isinstance(parameters, dict):
-            metadata_scheme = MetadataScheme.FOOOCUS
-
-        if isinstance(parameters, str):
-            metadata_scheme = MetadataScheme.A1111
-
-    return parameters, metadata_scheme
+    if not isinstance(parameters, str) or not parameters.strip():
+        return None, None
+    try:
+        data = json.loads(parameters)
+    except (ValueError, RecursionError):
+        data = None
+    if isinstance(data, dict):
+        return data, MetadataScheme.FOOOCUS
+    if scheme in ('fooocus', b'fooocus'):
+        return None, None
+    return parameters, MetadataScheme.A1111
 
 
 def get_exif(metadata: str | None, metadata_scheme: str):
     exif = Image.Exif()
     # tags see see https://github.com/python-pillow/Pillow/blob/9.2.x/src/PIL/ExifTags.py
     # 0x9286 = UserComment
-    exif[0x9286] = metadata
+    if metadata:
+        exif[0x9286] = metadata if metadata.isascii() else b'UNICODE\0' + metadata.encode('utf-16-be')
     # 0x0131 = Software
     exif[0x0131] = fooocus_version.full_version
     # 0x927C = MakerNote

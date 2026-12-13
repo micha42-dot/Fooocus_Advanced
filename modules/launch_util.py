@@ -4,9 +4,11 @@ import importlib.util
 import shutil
 import subprocess
 import sys
+import tempfile
 import re
 import logging
 import importlib.metadata
+from pathlib import Path
 import packaging.version
 from packaging.requirements import Requirement
 
@@ -100,18 +102,27 @@ def requirements_met(requirements_file):
     return True
 
 
-def delete_folder_content(folder, prefix=None):
-    result = True
+def prepare_temp_directory(parent, cleanup):
+    import psutil  # Available after the launcher's dependency installation.
 
-    for filename in os.listdir(folder):
-        file_path = os.path.join(folder, filename)
-        try:
-            if os.path.isfile(file_path) or os.path.islink(file_path):
-                os.unlink(file_path)
-            elif os.path.isdir(file_path):
-                shutil.rmtree(file_path)
-        except Exception as e:
-            print(f'{prefix}Failed to delete {file_path}. Reason: {e}')
-            result = False
+    parent = Path(parent).resolve()
+    prefix = 'fooocus-session-'
+    owner_file = '.fooocus-owner-pid'
+    if cleanup:
+        for session in parent.glob(prefix + '*'):
+            marker = session / owner_file
+            try:
+                # Never follow a session symlink or Windows junction into another directory.
+                if Path(os.path.realpath(session)) != session or marker.is_symlink() or not marker.is_file():
+                    continue
+                owner = int(marker.read_text(encoding='ascii'))
+                if owner > 0 and not psutil.pid_exists(owner):
+                    shutil.rmtree(session)
+            except FileNotFoundError:
+                pass  # Another launcher may have reclaimed this session.
+            except (OSError, ValueError, OverflowError) as exc:
+                print(f'[Cleanup] Skipping {session}: {exc}')
 
-    return result
+    session = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+    (session / owner_file).write_text(str(os.getpid()), encoding='ascii')
+    return str(session)

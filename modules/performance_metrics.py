@@ -9,6 +9,9 @@ from datetime import datetime, timezone
 
 import torch
 
+from modules.composition import active_boxes
+from modules.external_api import API_BASE_MODEL
+
 
 _state = threading.local()
 
@@ -20,6 +23,11 @@ def _round(value):
 def _prompt_hash(prompt: str, negative_prompt: str) -> str:
     text = f'{prompt}\0{negative_prompt}'.encode('utf-8', errors='replace')
     return hashlib.sha256(text).hexdigest()[:16]
+
+
+def _settings_hash(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+    return hashlib.sha256(encoded).hexdigest()[:16]
 
 
 def _gpu_details():
@@ -36,15 +44,21 @@ class GenerationMetrics:
     def __init__(self, task, label: str):
         self.started = time.perf_counter()
         self.record = {
-            'schema': 1,
+            'schema': 2,
             'timestamp': datetime.now(timezone.utc).isoformat(),
             'label': label,
             'status': 'running',
             'workload': {
                 'prompt_hash': _prompt_hash(task.prompt, task.negative_prompt),
+                'styles': list(task.style_selections),
+                'composition_hash': _settings_hash(active_boxes(task.composition)),
+                'translate': task.translate_prompts,
+                'ordered_wildcards': task.read_wildcards_in_order,
+                'disable_seed_increment': task.disable_seed_increment,
                 'seed': task.seed,
                 'model': task.base_model_name,
                 'refiner': task.refiner_model_name,
+                'refiner_swap': task.refiner_swap_method,
                 'performance': task.performance_selection.value,
                 'resolution': task.aspect_ratios_selection,
                 'images': task.image_number,
@@ -73,6 +87,17 @@ class GenerationMetrics:
             'counters': {},
             'images': [],
         }
+
+        workload = self.record['workload']
+        if task.base_model_name == API_BASE_MODEL:
+            workload.update(api_provider=task.api_provider, api_model=task.api_model,
+                            api_enhance_prompt=task.api_enhance_prompt, api_creativity=task.api_creativity)
+            if task.refiner_model_name != 'None':
+                workload['api_refine_strength'] = task.api_refine_strength
+        if task.enhance_checkbox:
+            workload['enhance_hash'] = _settings_hash([
+                task.enhance_ctrls, task.enhance_uov_method, task.enhance_uov_processing_order,
+                task.enhance_uov_prompt_type, task.save_final_enhanced_image_only])
 
         import args_manager
 
@@ -180,6 +205,20 @@ def update_workload(**values):
     metrics = current_metrics()
     if metrics is not None:
         metrics.record['workload'].update(values)
+
+
+def record_prompts(tasks):
+    if current_metrics() is not None:
+        update_workload(resolved_prompt_hash=_settings_hash([
+            (task['task_seed'], task['styles'], task['positive'], task['negative']) for task in tasks
+        ]))
+
+
+def record_composition(composition):
+    metrics = current_metrics()
+    if metrics is not None:
+        metrics.record['workload'].setdefault('resolved_composition_hashes', []).append(
+            _settings_hash(active_boxes(composition)))
 
 
 def record_counter(name: str, value: int = 1):

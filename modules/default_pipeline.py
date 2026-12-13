@@ -14,7 +14,7 @@ from modules.clip_cache import get_clip_cache
 from ldm_patched.modules.model_base import SDXL, SDXLRefiner
 from ldm_patched.modules.supported_models import SD15
 from modules.sample_hijack import clip_separate
-from modules.util import get_file_from_folder_list, get_enabled_loras
+from modules.util import file_signature, get_file_from_folder_list, get_enabled_loras
 
 
 model_base = core.StableDiffusionModel()
@@ -83,10 +83,12 @@ def refresh_base_model(name, vae_name=None):
     if vae_name is not None and vae_name != modules.flags.default_vae:
         vae_filename = get_file_from_folder_list(vae_name, modules.config.path_vae)
 
-    if model_base.filename == filename and model_base.vae_filename == vae_filename:
+    files = (filename, file_signature(filename), vae_filename, file_signature(vae_filename) if vae_filename else None)
+    if model_base.loaded_files == files:
         return
 
     model_base = core.load_model(filename, vae_filename)
+    model_base.loaded_files = files
     print(f'Base model loaded: {model_base.filename}')
     print(f'VAE loaded: {model_base.vae_filename}')
     return
@@ -97,18 +99,20 @@ def refresh_base_model(name, vae_name=None):
 def refresh_refiner_model(name):
     global model_refiner
 
-    filename = get_file_from_folder_list(name, modules.config.paths_checkpoints)
-
-    if model_refiner.filename == filename:
-        return
-
-    model_refiner = core.StableDiffusionModel()
-
     if name == 'None':
+        model_refiner = core.StableDiffusionModel()
         print(f'Refiner unloaded.')
         return
 
+    filename = get_file_from_folder_list(name, modules.config.paths_checkpoints)
+    files = (filename, file_signature(filename))
+    if model_refiner.loaded_files == files:
+        return
+
+    # Release the previous refiner before allocating another checkpoint.
+    model_refiner = core.StableDiffusionModel()
     model_refiner = core.load_model(filename)
+    model_refiner.loaded_files = files
     print(f'Refiner model loaded: {model_refiner.filename}')
 
     if isinstance(model_refiner.unet.model, SDXL):
@@ -341,6 +345,9 @@ def calculate_sigmas(sampler, model, scheduler, steps, denoise):
 def get_candidate_vae(steps, switch, denoise=1.0, refiner_swap_method='joint'):
     assert refiner_swap_method in ['joint', 'separate', 'vae']
 
+    if switch >= steps:
+        return final_vae, None
+
     if final_refiner_vae is not None and final_refiner_unet is not None:
         if denoise > 0.9:
             return final_vae, final_refiner_vae
@@ -361,7 +368,11 @@ def process_diffusion(positive_cond, negative_cond, steps, switch, width, height
 
     assert refiner_swap_method in ['joint', 'separate', 'vae']
 
-    if final_refiner_vae is not None and final_refiner_unet is not None:
+    if switch >= steps:
+        # A switch at the end leaves no second sampling pass or VAE conversion.
+        refiner_swap_method = 'joint'
+        target_refiner_unet = target_refiner_vae = None
+    elif final_refiner_vae is not None and final_refiner_unet is not None:
         # Refiner Use Different VAE (then it is SD15)
         if denoise > 0.9:
             refiner_swap_method = 'vae'
@@ -396,6 +407,9 @@ def process_diffusion(positive_cond, negative_cond, steps, switch, width, height
         sigma_min, sigma_max, seed=image_seed, cpu=False)
 
     decoded_latent = None
+    # A second sampler gets a fresh stream instead of replaying the first pass.
+    tile_batch = isinstance(image_seed, (list, tuple))
+    refiner_seed = [seed + 1 for seed in image_seed] if tile_batch else image_seed + 1
 
     if refiner_swap_method == 'joint':
         sampled_latent = core.ksampler(
@@ -450,7 +464,7 @@ def process_diffusion(positive_cond, negative_cond, steps, switch, width, height
             negative=clip_separate(negative_cond, target_model=target_model.model, target_clip=target_clip),
             latent=sampled_latent,
             steps=steps, start_step=switch, last_step=steps, disable_noise=True, force_full_denoise=True,
-            seed=image_seed,
+            seed=refiner_seed if tile_batch else image_seed,
             denoise=denoise,
             callback_function=callback,
             cfg=cfg_scale,
@@ -518,7 +532,7 @@ def process_diffusion(positive_cond, negative_cond, steps, switch, width, height
             negative=clip_separate(negative_cond, target_model=target_model.model, target_clip=target_clip),
             latent=sampled_latent,
             steps=len_sigmas, start_step=0, last_step=len_sigmas, disable_noise=False, force_full_denoise=True,
-            seed=image_seed+1,
+            seed=refiner_seed,
             denoise=denoise,
             callback_function=callback,
             cfg=cfg_scale,

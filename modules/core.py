@@ -19,12 +19,13 @@ import ldm_patched.modules.samplers
 import ldm_patched.modules.latent_formats
 
 from ldm_patched.modules.sd import load_checkpoint_guess_config
+from ldm_patched.ldm.models.autoencoder import use_posterior_mode
 from ldm_patched.contrib.external import VAEDecode, EmptyLatentImage, VAEEncode, VAEEncodeTiled, VAEDecodeTiled, \
     ControlNetApplyAdvanced
 from ldm_patched.contrib.external_freelunch import FreeU_V2
 from ldm_patched.modules.sample import prepare_mask
 from modules.lora import match_lora
-from modules.util import get_file_from_folder_list
+from modules.util import file_signature, get_file_from_folder_list
 from ldm_patched.modules.lora import model_lora_keys_unet, model_lora_keys_clip
 from modules.config import path_embeddings
 from ldm_patched.contrib.external_model_advanced import ModelSamplingDiscrete, ModelSamplingContinuousEDM
@@ -50,7 +51,8 @@ class StableDiffusionModel:
         self.vae_filename = vae_filename
         self.unet_with_lora = unet
         self.clip_with_lora = clip
-        self.visited_loras = ''
+        self.loaded_files = None
+        self.visited_loras = None
 
         self.lora_key_map_unet = {}
         self.lora_key_map_clip = {}
@@ -68,15 +70,8 @@ class StableDiffusionModel:
     def refresh_loras(self, loras):
         assert isinstance(loras, list)
 
-        if self.visited_loras == str(loras):
-            return
-
-        self.visited_loras = str(loras)
-
         if self.unet is None:
             return
-
-        print(f'Request to load LoRAs {str(loras)} for model [{self.filename}].')
 
         loras_to_load = []
 
@@ -93,12 +88,15 @@ class StableDiffusionModel:
                 print(f'Lora file not found: {lora_filename}')
                 continue
 
-            loras_to_load.append((lora_filename, weight))
+            loras_to_load.append((lora_filename, weight, file_signature(lora_filename)))
 
-        self.unet_with_lora = self.unet.clone() if self.unet is not None else None
-        self.clip_with_lora = self.clip.clone() if self.clip is not None else None
+        if self.visited_loras == loras_to_load:
+            return
 
-        for lora_filename, weight in loras_to_load:
+        print(f'Request to load LoRAs {loras} for model [{self.filename}].')
+        unet = self.unet.clone()
+        clip = self.clip.clone() if self.clip is not None else None
+        for lora_filename, weight, _ in loras_to_load:
             lora_unmatch = ldm_patched.modules.utils.load_torch_file(lora_filename, safe_load=False)
             lora_unet, lora_unmatch = match_lora(lora_unmatch, self.lora_key_map_unet)
             lora_clip, lora_unmatch = match_lora(lora_unmatch, self.lora_key_map_clip)
@@ -111,21 +109,25 @@ class StableDiffusionModel:
                 print(f'Loaded LoRA [{lora_filename}] for model [{self.filename}] '
                       f'with unmatched keys {list(lora_unmatch.keys())}')
 
-            if self.unet_with_lora is not None and len(lora_unet) > 0:
-                loaded_keys = self.unet_with_lora.add_patches(lora_unet, weight)
+            if lora_unet:
+                loaded_keys = unet.add_patches(lora_unet, weight)
                 print(f'Loaded LoRA [{lora_filename}] for UNet [{self.filename}] '
                       f'with {len(loaded_keys)} keys at weight {weight}.')
                 for item in lora_unet:
                     if item not in loaded_keys:
                         print("UNet LoRA key skipped: ", item)
 
-            if self.clip_with_lora is not None and len(lora_clip) > 0:
-                loaded_keys = self.clip_with_lora.add_patches(lora_clip, weight)
+            if clip is not None and lora_clip:
+                loaded_keys = clip.add_patches(lora_clip, weight)
                 print(f'Loaded LoRA [{lora_filename}] for CLIP [{self.filename}] '
                       f'with {len(loaded_keys)} keys at weight {weight}.')
                 for item in lora_clip:
                     if item not in loaded_keys:
                         print("CLIP LoRA key skipped: ", item)
+
+        self.unet_with_lora = unet
+        self.clip_with_lora = clip
+        self.visited_loras = loras_to_load
 
 
 @torch.no_grad()
@@ -180,9 +182,15 @@ def decode_vae(vae, latent_image, tiled=False):
 
 @torch.no_grad()
 @torch.inference_mode()
-def encode_vae(vae, pixels, tiled=False):
+def encode_vae(vae, pixels, tiled=False, detail_tile=False):
     latent_cache = get_latent_cache()
-    if tiled:
+    if detail_tile:
+        # A sampled posterior would depend on unrelated RNG draws and tile batch size.
+        with use_posterior_mode():
+            samples = latent_cache.get_or_encode(
+                vae, pixels, 'detail-mode',
+                lambda: opVAEEncode.encode(pixels=pixels, vae=vae)[0]['samples'])
+    elif tiled:
         samples = latent_cache.get_or_encode(
             vae, pixels, 'tiled-512',
             lambda: opVAEEncodeTiled.encode(pixels=pixels, vae=vae, tile_size=512)[0]['samples'])
@@ -296,13 +304,6 @@ def ksampler(model, positive, negative, latent, seed=None, steps=30, cfg=7.0, sa
 
     if disable_noise:
         noise = torch.zeros(latent_image.size(), dtype=latent_image.dtype, layout=latent_image.layout, device="cpu")
-    elif isinstance(seed, (list, tuple)):
-        if len(seed) != latent_image.shape[0]:
-            raise ValueError('The number of seeds must match the latent batch size.')
-        noise = torch.cat([
-            ldm_patched.modules.sample.prepare_noise(latent_image[index:index + 1], int(item_seed))
-            for index, item_seed in enumerate(seed)
-        ], dim=0)
     else:
         batch_inds = latent["batch_index"] if "batch_index" in latent else None
         noise = ldm_patched.modules.sample.prepare_noise(latent_image, seed, batch_inds)

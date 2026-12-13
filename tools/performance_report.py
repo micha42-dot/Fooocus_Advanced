@@ -3,6 +3,7 @@ import json
 import math
 import os
 import statistics
+from collections import defaultdict
 
 import numpy as np
 from PIL import Image
@@ -53,21 +54,35 @@ def compare(records, baseline_label, candidate_label):
     baseline_summary = summarize(baseline)
     candidate_summary = summarize(candidate)
 
-    speedup = None
-    if baseline_summary['median_seconds'] and candidate_summary['median_seconds']:
-        speedup = baseline_summary['median_seconds'] / candidate_summary['median_seconds']
+    def completed_by_workload(runs):
+        groups = defaultdict(list)
+        for run in runs:
+            if run.get('status') == 'complete' and run.get('workload'):
+                groups[workload_key(run)].append(run)
+        return groups
 
-    by_workload = {workload_key(record): record for record in baseline if record.get('status') == 'complete'}
+    baseline_groups = completed_by_workload(baseline)
+    candidate_groups = completed_by_workload(candidate)
+    speedups = []
     image_scores = []
-    for record in candidate:
-        reference = by_workload.get(workload_key(record))
-        if reference is None:
-            continue
-        for reference_image, candidate_image in zip(reference.get('images', []), record.get('images', [])):
-            score = compare_images(reference_image['path'], candidate_image['path'])
-            if score is not None:
-                image_scores.append(score)
+    for key in baseline_groups.keys() & candidate_groups.keys():
+        references, candidates = baseline_groups[key], candidate_groups[key]
+        before = statistics.median(run['total_seconds'] for run in references)
+        after = statistics.median(run['total_seconds'] for run in candidates)
+        if before > 0 and after > 0:
+            speedups.append(before / after)
 
+    for record in candidate:
+        if record.get('status') != 'complete' or not record.get('workload'):
+            continue
+        references = baseline_groups.get(workload_key(record))
+        if references:
+            for reference_image, candidate_image in zip(references[-1].get('images', []), record.get('images', [])):
+                score = compare_images(reference_image['path'], candidate_image['path'])
+                if score is not None:
+                    image_scores.append(score)
+
+    speedup = statistics.median(speedups) if speedups else None
     return baseline_summary, candidate_summary, speedup, image_scores
 
 
@@ -82,7 +97,8 @@ def main():
         load_records(args.log), args.baseline, args.candidate)
     print(f'Baseline:  {baseline}')
     print(f'Candidate: {candidate}')
-    print(f'Speedup:   {speedup:.3f}x' if speedup is not None else 'Speedup:   unavailable')
+    print(f'Speedup:   {speedup:.3f}x (median across matched workloads)' if speedup is not None
+          else 'Speedup:   unavailable (no matched workloads with positive timings)')
     if image_scores:
         print(f'Image MAE: {statistics.median(score["mae"] for score in image_scores):.4f}')
         print(f'Image PSNR: {statistics.median(score["psnr"] for score in image_scores):.2f} dB')

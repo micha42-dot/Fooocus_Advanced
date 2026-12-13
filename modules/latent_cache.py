@@ -60,10 +60,10 @@ class LatentCache:
         if self.max_bytes == 0:
             return
 
-        cached_samples = samples.detach().to('cpu').contiguous().clone()
-        size = cached_samples.nelement() * cached_samples.element_size()
+        size = samples.nelement() * samples.element_size()
         if size > self.max_bytes:
             return
+        cached_samples = samples.detach().to('cpu', memory_format=torch.contiguous_format, copy=True)
 
         if key is None:
             key = self._key(vae, pixels, variant)

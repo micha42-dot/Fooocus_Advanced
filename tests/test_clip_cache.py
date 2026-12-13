@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -11,6 +12,14 @@ class DummyClip:
 
 
 class TestClipConditionCache(unittest.TestCase):
+    def test_oversized_condition_is_not_cloned(self):
+        cache = ClipConditionCache(8)
+        condition = (torch.ones(2), {'pooled_output': torch.ones(1)})
+        with patch('modules.clip_cache._clone_condition') as clone:
+            self.assertIs(cache.get_or_encode(DummyClip(), 'prompt', lambda: condition), condition)
+        clone.assert_not_called()
+        self.assertEqual(cache.stats()['entries'], 0)
+
     def test_reuses_conditions_and_returns_clones(self):
         cache = ClipConditionCache(1024)
         clip = DummyClip()

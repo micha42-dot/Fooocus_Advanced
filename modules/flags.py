@@ -248,7 +248,11 @@ class Performance(Enum):
 
     @classmethod
     def by_steps(cls, steps: int | str):
-        return cls[Steps(int(steps)).name]
+        count = int(steps)
+        matches = [mode for mode in cls if mode.steps() == count]
+        if len(matches) != 1:
+            raise ValueError(f'No unique performance mode for {count} steps')
+        return matches[0]
 
     @classmethod
     def has_restricted_features(cls, x) -> bool:

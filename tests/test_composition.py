@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
+from modules.worker_queue import WorkerQueue
 from modules.composition import (
     EMPTY_COMPOSITION, COMPOSITION_METHOD, CompositionError, active_boxes, build_box_masks, compose_conditioning,
     parse_composition, serialize_composition, spatial_metadata, validate_composition_mode,
@@ -108,22 +109,25 @@ class TestComposition(unittest.TestCase):
             pass
 
         for error in (None, CompositionError('empty boxes'), RuntimeError('sampling failed'),
-                      APIError('API failed'), Cancelled('cancelled'), PreviewComplete()):
+                      APIError('API failed'), Cancelled('cancelled'), PreviewComplete(), InterruptedError(), 'stop', 'skip'):
             with self.subTest(error=error):
-                task = types.SimpleNamespace(processing=True, generate_image_grid=False, yields=[], results=[])
-                pending = [task]
+                task = types.SimpleNamespace(processing=True, generate_image_grid=False, yields=[], results=[],
+                                             interrupted=False, last_stop=False)
+                queue = WorkerQueue(None)
+                queue.take = Mock(side_effect=[task, EndLoop()])
 
-                def sleep(_):
-                    if not pending:
-                        raise EndLoop()
-
-                def handler(_):
-                    if error:
+                def handler(job):
+                    if error == 'stop':
+                        job.last_stop = 'stop'
+                    elif error == 'skip':
+                        job.interrupted = True
+                    elif error:
                         raise error
 
                 settings = {123: object()}
                 metrics = types.SimpleNamespace(begin_generation=Mock(), finish_generation=Mock())
-                namespace = dict(time=types.SimpleNamespace(sleep=sleep), async_tasks=pending,
+                namespace = dict(queue=queue, ldm_patched=types.SimpleNamespace(modules=types.SimpleNamespace(
+                                     model_management=types.SimpleNamespace(InterruptProcessingException=InterruptedError))),
                                  handler=handler, persist_last_enhancement=Mock(),
                                  performance_metrics=metrics, CompositionError=CompositionError,
                                  EarlyReturnException=PreviewComplete,
@@ -137,11 +141,11 @@ class TestComposition(unittest.TestCase):
                 self.assertFalse(task.processing)
                 self.assertEqual(sum(flag == 'finish' for flag, _ in task.yields), 1)
                 self.assertEqual(any(flag == 'error' for flag, _ in task.yields),
-                                 error is not None and not isinstance(error, (Cancelled, PreviewComplete)))
+                                 isinstance(error, (CompositionError, APIError, RuntimeError)))
                 self.assertEqual(settings, {})
                 metrics.finish_generation.assert_called_once_with(
                     'complete' if error is None or isinstance(error, PreviewComplete)
-                    else 'cancelled' if isinstance(error, Cancelled) else 'error')
+                    else 'cancelled' if isinstance(error, (Cancelled, InterruptedError, str)) else 'error')
 
 
     def test_controlnet_uses_distinct_spatial_crops_and_preserves_chains(self):
@@ -307,7 +311,7 @@ class TestComposition(unittest.TestCase):
         task = dict(task_seed=123, c=[[1, {}]], uc=[[2, {}]], positive=['forest'], positive_top_k=1)
         original_negative = task['uc']
         async_task = types.SimpleNamespace(composition=layout(), read_wildcards_in_order=False)
-        namespace = dict(active_boxes=active_boxes, COMPOSITION_METHOD=COMPOSITION_METHOD, parse_composition=parse_composition, random=random,
+        namespace = dict(active_boxes=active_boxes, performance_metrics=Mock(), COMPOSITION_METHOD=COMPOSITION_METHOD, parse_composition=parse_composition, random=random,
                          apply_arrays=lambda text, i: text, apply_wildcards=lambda text, *args: text,
                          async_task=async_task, task=task, current_task_id=0, progressbar=Mock(),
                          current_progress=1, task_width=1024, task_height=768,

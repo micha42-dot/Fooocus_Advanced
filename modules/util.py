@@ -175,6 +175,11 @@ def generate_temp_filename(folder='./outputs/', extension='png'):
     return date_string, os.path.abspath(result), filename
 
 
+def file_signature(filename):
+    stat = os.stat(filename)
+    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+
+
 def sha256(filename, use_addnet_hash=False, length=HASH_SHA256_LENGTH):
     if use_addnet_hash:
         with open(filename, "rb") as file:

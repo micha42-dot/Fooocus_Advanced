@@ -1,6 +1,10 @@
 import os
 import sys
 
+# The UI imports launch for preset changes, including when this file is the entry point.
+if __name__ == '__main__':
+    sys.modules['launch'] = sys.modules[__name__]
+
 print('[System ARGV] ' + str(sys.argv))
 
 root = os.path.dirname(os.path.abspath(__file__))
@@ -18,7 +22,7 @@ import platform
 import fooocus_version
 
 from build_launcher import build_launcher
-from modules.launch_util import is_installed, run, python, run_pip, requirements_met, delete_folder_content
+from modules.launch_util import is_installed, run, python, run_pip, requirements_met, prepare_temp_directory
 from modules import model_loader
 
 load_file_from_url = model_loader.load_file_from_url
@@ -98,20 +102,12 @@ set_model_downloads_enabled(not model_downloads_disabled)
 
 os.environ["U2NET_HOME"] = config.path_inpaint
 
+config.temp_path = prepare_temp_directory(config.temp_path, config.temp_path_cleanup_on_launch)
 os.environ['GRADIO_TEMP_DIR'] = config.temp_path
-
-if config.temp_path_cleanup_on_launch:
-    print(f'[Cleanup] Attempting to delete content of temp dir {config.temp_path}')
-    result = delete_folder_content(config.temp_path, '[Cleanup] ')
-    if result:
-        print("[Cleanup] Cleanup successful")
-    else:
-        print(f"[Cleanup] Failed to delete content of temp dir.")
 
 
 def download_models(default_model, previous_default_models, checkpoint_downloads, embeddings_downloads, lora_downloads, vae_downloads):
     from modules.model_paths import find_file_in_folder_list, get_file_name_from_folder_list
-    from modules.util import get_file_from_folder_list
 
     local_checkpoint_path = os.path.join(root, 'models', 'checkpoints')
     configured_paths = {
@@ -194,15 +190,13 @@ def download_models(default_model, previous_default_models, checkpoint_downloads
         if existing_file is not None:
             print(f'[Models] Using existing checkpoint: {existing_file}')
             continue
-        model_dir = os.path.dirname(get_file_from_folder_list(file_name, config.paths_checkpoints))
-        load_file_from_url(url=url, model_dir=model_dir, file_name=file_name)
+        load_file_from_url(url=url, model_dir=config.paths_checkpoints[0], file_name=file_name)
     for file_name, url in embeddings_downloads.items():
         load_file_from_url(url=url, model_dir=config.path_embeddings, file_name=file_name)
     for file_name, url in lora_downloads.items():
         if find_file_in_folder_list(file_name, config.paths_loras, recursive=True) is not None:
             continue
-        model_dir = os.path.dirname(get_file_from_folder_list(file_name, config.paths_loras))
-        load_file_from_url(url=url, model_dir=model_dir, file_name=file_name)
+        load_file_from_url(url=url, model_dir=config.paths_loras[0], file_name=file_name)
     for file_name, url in vae_downloads.items():
         load_file_from_url(url=url, model_dir=config.path_vae, file_name=file_name)
 
