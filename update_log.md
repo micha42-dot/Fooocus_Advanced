@@ -1,3 +1,11 @@
+# Fooocus Advanced 0.9.4 Experimental
+
+* Correct joint refiner timing and prevent VAE swaps from failing when the switch rounds to zero. Refiner results may change for the same seed.
+* Keep small inpaint masks intact and speed up mask softening and filling.
+* Keep tile seeds stable when upscaling retries with smaller batches. Preserve source prompts, seeds and styles during Enhance.
+* Improve queue cancellation, API image handling, metadata import and warnings for missing LoRAs and styles.
+* Keep saved images available if history logging fails. Release cached resources after interruptions and protect local work during updates.
+
 # Fooocus Advanced 0.9.3 Experimental
 
 * Fix Compose with Boxes being ignored in the GitHub version by forwarding regional conditioning to the sampler's cross-attention patches.

@@ -4,7 +4,7 @@ I consider Fooocus to be one of the most beautiful and elegant text-to-image too
 
 I'm cheekily calling it simply Fooocus Advanced.
 
-**Current experimental release: Fooocus Advanced 0.9.3**
+**Current experimental release: Fooocus Advanced 0.9.4**
 
 ### New features
 
@@ -47,7 +47,7 @@ Fooocus Advanced/
 Keep the folder names exactly as shown. The spelling `python_embeded` is intentional and is expected by the Windows launchers.
 
 You can also use 64-bit Python 3.12. In the directory containing `run.bat`, run `py -3.12 -m venv .venv`
-and `.venv\Scripts\python.exe -m pip install packaging==24.1`. The 0.9.2 Windows launchers can use this environment.
+and `.venv\Scripts\python.exe -m pip install packaging==24.1`. The Windows launchers can use this environment.
 
 Start Fooocus Advanced with `run.bat`. On its first launch, Fooocus checks the bundled Python environment, installs missing dependencies, and may download the default model. Use `run_no_download.bat` to prevent all automatic model downloads; in that mode, place an SDXL checkpoint in `Fooocus/models/checkpoints` before starting.
 
